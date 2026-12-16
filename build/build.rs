@@ -1,10 +1,28 @@
+//! Build script of `ros-env`. It finds the Rust crates that `rosidl_generator_rs`
+//! installs on `AMENT_PREFIX_PATH` and generates the `interfaces.rs` that `src/lib.rs`
+//! includes.
+
+mod codegen;
+mod interfaces;
+
 use ament_rs::{AMENT_PREFIX_PATH_ENV_VAR, search_paths::get_search_paths};
 use cargo_toml::Manifest;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::{env, fs};
 
+use crate::codegen::{render_interfaces, write_if_changed};
+use crate::interfaces::{InterfaceSelection, SelectedInterface};
+
+/// Stop the build with a diagnostic owned by `ros-env`.
+fn fail(message: impl Display) -> ! {
+    eprintln!("ros-env: {message}");
+    std::process::exit(1);
+}
+
+/// Return whether the manifest at `path` marks a generated crate with
+/// `[package.metadata.ros-env] include = true`. An unreadable manifest is not marked.
 fn is_marked_for_inclusion(path: &PathBuf) -> bool {
     Manifest::from_path(path)
         .map(|manifest| {
@@ -20,10 +38,10 @@ fn is_marked_for_inclusion(path: &PathBuf) -> bool {
         .unwrap_or(false)
 }
 
+/// Return the names of the dependencies with a `*` version requirement. They are
+/// assumed to be other exported interface packages, whose modules the crate's code
+/// refers to.
 fn star_dep_names(manifest: &Manifest) -> Vec<String> {
-    // Find all dependencies for this crate that have a `*` version requirement.
-    // We will assume that these are other exported dependencies that need symbols
-    // exposed in their module.
     manifest
         .dependencies
         .iter()
@@ -32,13 +50,8 @@ fn star_dep_names(manifest: &Manifest) -> Vec<String> {
         .collect()
 }
 
-fn star_deps_to_use(manifest: &Manifest) -> String {
-    star_dep_names(manifest)
-        .into_iter()
-        .map(|name| format!("use crate::{name};\n"))
-        .collect()
-}
-
+/// Return the package name of an installed crate from its directory,
+/// `<prefix>/share/<package>/rust`.
 fn crate_name_from_ament_package_dir(package_dir: &Path) -> &str {
     package_dir
         .parent()
@@ -47,26 +60,8 @@ fn crate_name_from_ament_package_dir(package_dir: &Path) -> &str {
         .expect("AMENT package directory should be <prefix>/share/<package>/rust")
 }
 
-fn try_rustfmt(path: &Path) {
-    match Command::new("rustfmt")
-        .arg("--edition")
-        .arg("2021")
-        .arg(path)
-        .status()
-    {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            println!("cargo:warning=rustfmt exited with status: {status}");
-        }
-        Err(err) => {
-            println!(
-                "cargo:warning=failed to run rustfmt for {}: {err}",
-                path.display()
-            );
-        }
-    }
-}
-
+/// Generate `$OUT_DIR/interfaces.rs` with a module for every generated interface
+/// package on `AMENT_PREFIX_PATH`.
 fn main() {
     // `src/shim.rs` provides the packages instead, so there is nothing to do.
     if env::var_os("CARGO_FEATURE_USE_ROS_SHIM").is_some() {
@@ -198,63 +193,28 @@ fn main() {
         }
     }
 
-    let content: String = export_crate_tomls
-        .iter()
-        .filter_map(|path| path.parent().map(|p| p.to_path_buf()))
-        .map(|package_dir| {
-            let package = crate_name_from_ament_package_dir(&package_dir);
-
-            // Find all dependencies for this crate that have a `*` version requirement.
-            // We will assume that these are other exported dependencies that need symbols
-            // exposed in their module.
-            let dependencies: String = Manifest::from_path(package_dir.clone().join("Cargo.toml"))
-                .iter()
-                .map(star_deps_to_use)
-                .collect();
-
-            let internal_mods: String = fs::read_dir(package_dir.join("src"))
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.path().is_file())
-                // Ignore lib.rs and any rmw.rs. lib.rs is only used if the crate is consumed
-                // independently, and rmw.rs files need their top-level module
-                // (i.e., msg, srv, action) to exist to be re-exported.
-                .filter(|entry| {
-                    let name = entry.file_name();
-                    name != "lib.rs" && name != "rmw.rs"
-                })
-                // Wrap the inclusion of each file in a module matching the file stem
-                // so that the generated code can be imported like `ros_env::std_msgs::msgs::Bool`
-                .filter_map(|e| {
-                    let path = std::path::absolute(e.path()).expect("Failed to get absolute path for idiomatic module");
-                    path.file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .map(|stem| {
-                            let idiomatic_path = path.to_string_lossy().replace('\\', "/");
-
-                            let parent = path
-                                .parent()
-                                .expect("Failed to create rmw path");
-
-                            let rmw_path = parent
-                                .join(stem)
-                                .join("rmw.rs")
-                                .to_string_lossy()
-                                .replace('\\', "/");
-
-                            format!("pub mod {stem} {{ {dependencies} include!(\"{idiomatic_path}\"); pub mod rmw {{ {dependencies} include!(\"{rmw_path}\"); }} }}")
-                        })
-                })
-                .collect();
-
-            format!("#[allow(unused_imports, missing_docs)]\npub mod {package} {{ {internal_mods} }}")
+    let packages = export_crate_tomls
+        .into_iter()
+        .filter_map(|cargo_toml| {
+            let rust_dir = cargo_toml.parent()?.to_path_buf();
+            let name = crate_name_from_ament_package_dir(&rust_dir).to_owned();
+            let mut dependencies = dependencies_by_package
+                .get(&name)
+                .cloned()
+                .unwrap_or_default();
+            dependencies.sort();
+            dependencies.dedup();
+            Some(SelectedInterface {
+                name,
+                rust_dir,
+                dependencies,
+            })
         })
         .collect();
 
+    let source =
+        render_interfaces(&InterfaceSelection::new(packages)).unwrap_or_else(|err| fail(err));
     let out_path =
         PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set")).join("interfaces.rs");
-    fs::write(&out_path, content).expect("Failed to write interfaces.rs");
-
-    try_rustfmt(&out_path);
+    write_if_changed(&out_path, &source).unwrap_or_else(|err| fail(err));
 }

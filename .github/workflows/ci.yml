@@ -8,7 +8,7 @@ on:
 
 jobs:
   check:
-    name: Format, Clippy & Docs
+    name: Format, Clippy, Docs & Tests
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: '--cfg ros_distro="humble"'
@@ -29,3 +29,6 @@ jobs:
 
       - name: Build documentation (docs.rs config)
         run: cargo doc --locked --no-deps --features use_ros_shim
+
+      - name: Run build script unit tests
+        run: cargo test --locked --features use_ros_shim --test build_unit
