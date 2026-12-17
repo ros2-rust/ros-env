@@ -97,7 +97,10 @@ fn main() {
 /// the network or the lockfile, so a workspace that did not opt in never sees an error
 /// from here.
 fn select_from_workspace(registry: &InterfaceRegistry) -> (InterfaceSelection, Vec<String>) {
-    let fallback = match WorkspaceRequests::load() {
+    // Cargo enables the feature for builds of tests when it is set in `[dev-dependencies]`.
+    let include_dev_interfaces = env::var_os("CARGO_FEATURE_DEV_INTERFACES").is_some();
+
+    let fallback = match WorkspaceRequests::load(include_dev_interfaces) {
         Ok((requests, warnings)) => {
             // Shown before resolving, which can fail the build.
             for message in warnings {

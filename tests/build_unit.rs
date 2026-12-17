@@ -467,7 +467,7 @@ fn extract_collects_workspace_and_member_declarations() {
         "metadata": { "ros-env": { "interfaces": ["sensor_msgs"] } },
     }));
 
-    let workspace = WorkspaceRequests::from_metadata(&metadata).unwrap();
+    let workspace = WorkspaceRequests::from_metadata(&metadata, false).unwrap();
     assert_eq!(
         format!("{:?}", workspace.requests()),
         "InterfaceRequests { required: {\"geometry_msgs\": {\"a\"}, \
@@ -490,10 +490,80 @@ fn extract_collects_workspace_and_member_declarations() {
         "workspace_root": "/ws", "target_directory": "/ws/target",
     }));
     assert!(
-        WorkspaceRequests::from_metadata(&undeclared)
+        !WorkspaceRequests::from_metadata(&undeclared, false)
             .unwrap()
-            .requests()
-            .is_empty()
+            .declares()
+    );
+}
+
+#[test]
+fn extract_adds_dev_interfaces_of_the_workspace_and_members_only_for_tests() {
+    let dev_dependency = |features: &[&str], kind: Option<&str>| json!([{ "name": "ros-env", "kind": kind, "features": features }]);
+    let metadata = |member: serde_json::Value| {
+        parse_metadata(json!({
+            "packages": [
+                member,
+                // Only dev-interfaces still opts in.
+                { "id": "b", "name": "b", "manifest_path": "/ws/b/Cargo.toml",
+                  "metadata": { "ros-env": { "dev-interfaces": ["test_msgs"] } },
+                  "dependencies": dev_dependency(&["dev-interfaces"], Some("dev")) },
+            ],
+            "workspace_members": ["a", "b"],
+            "workspace_root": "/ws", "target_directory": "/ws/target",
+            "metadata": { "ros-env": { "dev-interfaces": ["example_interfaces"] } },
+        }))
+    };
+    let member = |dependencies: serde_json::Value| {
+        json!({
+            "id": "a", "name": "a", "manifest_path": "/ws/a/Cargo.toml",
+            "metadata": { "ros-env": {
+                "interfaces": ["std_msgs"], "dev-interfaces": ["test_msgs"],
+            } },
+            "dependencies": dependencies,
+        })
+    };
+    let wired = metadata(member(dev_dependency(&["dev-interfaces"], Some("dev"))));
+
+    let workspace = WorkspaceRequests::from_metadata(&wired, false).unwrap();
+    assert!(workspace.declares());
+    assert_eq!(
+        format!("{:?}", workspace.requests()),
+        "InterfaceRequests { required: {\"std_msgs\": {\"a\"}}, optional: {} }"
+    );
+    let workspace = WorkspaceRequests::from_metadata(&wired, true).unwrap();
+    assert_eq!(
+        format!("{:?}", workspace.requests()),
+        "InterfaceRequests { required: {\"example_interfaces\": {\"the workspace\"}, \
+         \"std_msgs\": {\"a\"}, \"test_msgs\": {\"a\", \"b\"}}, optional: {} }"
+    );
+
+    // Without the feature in `[dev-dependencies]`, the dev-interfaces would never be
+    // included, and on a normal dependency they would be included in every build.
+    for dependencies in [
+        json!([]),
+        dev_dependency(&[], Some("dev")),
+        dev_dependency(&["dev-interfaces"], None),
+    ] {
+        let err = WorkspaceRequests::from_metadata(&metadata(member(dependencies)), false)
+            .err()
+            .expect("dev-interfaces without the feature");
+        assert!(
+            err.contains("`a` declares `dev-interfaces`") && err.contains("[dev-dependencies]"),
+            "got: {err}"
+        );
+    }
+
+    let invalid = metadata(json!({
+        "id": "a", "name": "a", "manifest_path": "/ws/a/Cargo.toml",
+        "metadata": { "ros-env": { "dev-interfaces": ["test-msgs"] } },
+        "dependencies": dev_dependency(&["dev-interfaces"], Some("dev")),
+    }));
+    let err = WorkspaceRequests::from_metadata(&invalid, false)
+        .err()
+        .expect("invalid name");
+    assert!(
+        err.contains("`dev-interfaces`") && err.contains("`test_msgs`"),
+        "got: {err}"
     );
 }
 
@@ -510,19 +580,23 @@ fn extract_rejects_unknown_metadata_keys_and_invalid_names() {
         }))
     };
 
-    let err = WorkspaceRequests::from_metadata(&declaring(json!({ "interface": ["std_msgs"] })))
-        .err()
-        .expect("typo should be rejected");
+    let err =
+        WorkspaceRequests::from_metadata(&declaring(json!({ "interface": ["std_msgs"] })), false)
+            .err()
+            .expect("typo should be rejected");
     assert!(err.contains("unknown field `interface`"), "got: {err}");
     assert!(err.contains("in `a`"), "got: {err}");
 
-    let err = WorkspaceRequests::from_metadata(&declaring(json!({ "interfaces": ["std-msgs"] })))
-        .err()
-        .expect("invalid name should be rejected");
+    let err =
+        WorkspaceRequests::from_metadata(&declaring(json!({ "interfaces": ["std-msgs"] })), false)
+            .err()
+            .expect("invalid name should be rejected");
     assert!(err.contains("Did you mean `std_msgs`?"), "got: {err}");
 
     // The marker generated interface crates carry is allowed.
-    assert!(WorkspaceRequests::from_metadata(&declaring(json!({ "include": true }))).is_ok());
+    assert!(
+        WorkspaceRequests::from_metadata(&declaring(json!({ "include": true })), false).is_ok()
+    );
 }
 
 #[test]
@@ -592,7 +666,7 @@ fn dependency_declarations_follow_the_graph_to_this_ros_env() {
         ] },
     }));
 
-    let mut workspace = WorkspaceRequests::from_metadata(&manifests).unwrap();
+    let mut workspace = WorkspaceRequests::from_metadata(&manifests, false).unwrap();
     let warnings = workspace
         .add_dependency_requests(&graph, &graph, "ros-env")
         .unwrap();
@@ -660,7 +734,7 @@ fn dependency_declarations_only_built_with_features_are_optional() {
         ] },
     }));
 
-    let mut workspace = WorkspaceRequests::from_metadata(&manifests).unwrap();
+    let mut workspace = WorkspaceRequests::from_metadata(&manifests, false).unwrap();
     workspace
         .add_dependency_requests(&default_graph, &all_features_graph, "ros-env")
         .unwrap();
@@ -678,7 +752,7 @@ fn dependency_declarations_only_built_with_features_are_optional() {
         "workspace_root": "/ws", "target_directory": "/ws/target",
         "resolve": { "nodes": [{ "id": "app", "deps": [edge("viz")] }, { "id": "viz", "deps": [] }] },
     }));
-    let mut workspace = WorkspaceRequests::from_metadata(&manifests).unwrap();
+    let mut workspace = WorkspaceRequests::from_metadata(&manifests, false).unwrap();
     workspace
         .add_dependency_requests(&default_graph, &all_features_graph, "ros-env")
         .unwrap();
@@ -686,6 +760,60 @@ fn dependency_declarations_only_built_with_features_are_optional() {
         format!("{:?}", workspace.requests()),
         "InterfaceRequests { required: {\"std_msgs\": {\"app\", \"nav\"}}, \
          optional: {\"nav_msgs\": {\"nav\"}, \"visualization_msgs\": {\"viz\"}} }"
+    );
+}
+
+#[test]
+fn dev_dependency_declarations_count_only_when_building_tests() {
+    let edge =
+        |pkg: &str, kind: Option<&str>| json!({ "pkg": pkg, "dep_kinds": [{ "kind": kind }] });
+    let graph = parse_metadata(json!({
+        "packages": [
+            { "id": "app", "name": "app", "manifest_path": "/ws/app/Cargo.toml",
+              "metadata": declares(&["std_msgs"]) },
+            // A test helper, whose own dev-interfaces are for its own tests only.
+            { "id": "helper", "name": "helper", "manifest_path": "/reg/helper/Cargo.toml",
+              "source": "registry",
+              "metadata": { "ros-env": {
+                  "interfaces": ["test_msgs"], "dev-interfaces": ["not-a-module"],
+              } } },
+            // A dev-dependency of a dependency is never built for the workspace.
+            { "id": "lib", "name": "lib", "manifest_path": "/reg/lib/Cargo.toml",
+              "source": "registry", "metadata": declares(&["std_msgs"]) },
+            { "id": "lib_tests", "name": "lib_tests", "manifest_path": "/reg/lt/Cargo.toml",
+              "source": "registry", "metadata": declares(&["nav_msgs"]) },
+            { "id": "ros-env", "name": "ros-env", "manifest_path": "/reg/ros-env/Cargo.toml" },
+        ],
+        "workspace_members": ["app"],
+        "workspace_root": "/ws", "target_directory": "/ws/target",
+        "resolve": { "nodes": [
+            { "id": "app", "deps": [
+                edge("ros-env", None), edge("lib", None), edge("helper", Some("dev")),
+            ] },
+            { "id": "helper", "deps": [edge("ros-env", None)] },
+            { "id": "lib", "deps": [edge("ros-env", None), edge("lib_tests", Some("dev"))] },
+            { "id": "lib_tests", "deps": [edge("ros-env", None)] },
+            { "id": "ros-env", "deps": [] },
+        ] },
+    }));
+
+    let requests = |include_dev_interfaces: bool| {
+        let mut workspace =
+            WorkspaceRequests::from_metadata(&graph, include_dev_interfaces).unwrap();
+        let warnings = workspace
+            .add_dependency_requests(&graph, &graph, "ros-env")
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        format!("{:?}", workspace.requests())
+    };
+    assert_eq!(
+        requests(false),
+        "InterfaceRequests { required: {\"std_msgs\": {\"app\", \"lib\"}}, optional: {} }"
+    );
+    assert_eq!(
+        requests(true),
+        "InterfaceRequests { required: {\"std_msgs\": {\"app\", \"lib\"}, \
+         \"test_msgs\": {\"helper\"}}, optional: {} }"
     );
 }
 

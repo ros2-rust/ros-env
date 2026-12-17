@@ -1,0 +1,10 @@
+# Appended to `Cargo.toml.in` for the build in `tests/ros_e2e.rs` that takes the
+# interfaces the consumer declares instead of `ROS_ENV_INTERFACES`. The test replaces
+# @ROS_ENV@ with the path to this crate.
+
+[dev-dependencies]
+ros-env = { path = "@ROS_ENV@", features = ["dev-interfaces"] }
+
+[package.metadata.ros-env]
+interfaces = ["example_interfaces"]
+dev-interfaces = ["test_msgs"]

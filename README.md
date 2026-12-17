@@ -79,6 +79,28 @@ when installed and skipped with a warning when not. Cargo only shows the warning
 `ros-env` from a registry with `cargo build -vv`, so a skipped interface that the build turns
 out to need usually shows up as an error such as ``could not find `nav_msgs` in `ros_env` ``.
 
+### Interfaces for tests only
+Interfaces that only tests, examples or benchmarks use go in `dev-interfaces`, together with
+the `dev-interfaces` feature of `ros-env` in `[dev-dependencies]`:
+
+```toml
+[dependencies]
+ros-env = "0.3"
+
+[dev-dependencies]
+ros-env = { version = "0.3", features = ["dev-interfaces"] }
+
+[package.metadata.ros-env]
+interfaces = ["std_msgs"]
+dev-interfaces = ["test_msgs"]
+```
+
+Cargo enables the feature when it builds tests, so `cargo test` includes `test_msgs` and
+`cargo build` does not. What the dev-dependencies of workspace members declare also counts in
+those builds. The `dev-interfaces` of dependencies are never included. A virtual workspace
+needs `resolver = "2"` or later under `[workspace]`, because the default resolver 1 enables
+the features of dev-dependencies in every build.
+
 ### Offline builds
 To add what dependencies declare, `ros-env` reads the workspace's dependency graph with
 `cargo metadata`. That needs the manifest of every package in the graph, dev-dependencies and

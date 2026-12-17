@@ -51,6 +51,10 @@ serde = ["dep:serde", "dep:serde-big-array", "rosidl_runtime_rs/serde"]
 # Replaces the packages found in the environment with the stubs in `src/shim.rs`,
 # so that dependents can be built and documented without a ROS 2 installation.
 use_ros_shim = ["dep:paste", "rosidl_runtime_rs/use_ros_shim"]
+# Adds the `dev-interfaces` that workspace members declare in
+# `[package.metadata.ros-env]`. Enable it under `[dev-dependencies]` so they are only
+# included when building tests.
+dev-interfaces = []
 
 [package.metadata.docs.rs]
 features = ["use_ros_shim"]

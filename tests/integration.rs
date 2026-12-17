@@ -5,7 +5,8 @@
 mod common;
 
 use common::{
-    TempDir, assert_success, cargo_cmd, ros_env_dir, write_file, write_generated_manifest,
+    TempDir, assert_packages, assert_success, cargo_cmd, generated_interfaces, ros_env_dir,
+    write_file, write_generated_manifest,
 };
 use std::fs;
 use std::path::Path;
@@ -802,6 +803,95 @@ fn optional_dependency_declarations_are_included_when_installed() {
         &out,
         "`nav_msgs`, requested by nav_lib",
         "optional dependency enabled by default",
+    );
+}
+
+#[test]
+fn dev_interfaces_are_included_only_when_building_tests() {
+    let tmp = TempDir::new("dev-interfaces");
+    let prefix = tmp.path().join("ros");
+    let app = tmp.path().join("app");
+    let lib = tmp.path().join("std_lib");
+    create_std_and_broken_msgs(&prefix);
+    create_mock_interface_crate(
+        &prefix,
+        "test_msgs",
+        true,
+        &[],
+        "pub struct Basic;\n",
+        "pub struct Basic;\n",
+    );
+
+    // A dependency's dev-interfaces are for its own tests, never for the workspace's.
+    write_file(
+        &lib.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"std_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nros-env = {{ path = {ros_env:?} }}\n\n\
+             [dev-dependencies]\nros-env = {{ path = {ros_env:?}, features = [\"dev-interfaces\"] }}\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"std_msgs\"]\n\
+             dev-interfaces = [\"missing_msgs\"]\n",
+            ros_env = ros_env_dir()
+        ),
+    );
+    write_file(&lib.join("src/lib.rs"), USES_STD_MSGS);
+
+    // The app declares nothing but dev-interfaces, which still opts it in.
+    write_file(
+        &app.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nros-env = {{ path = {ros_env:?} }}\nstd_lib = {{ path = {lib:?} }}\n\n\
+             [dev-dependencies]\nros-env = {{ path = {ros_env:?}, features = [\"dev-interfaces\"] }}\n\n\
+             [package.metadata.ros-env]\ndev-interfaces = [\"test_msgs\"]\n",
+            ros_env = ros_env_dir()
+        ),
+    );
+    write_file(
+        &app.join("src/lib.rs"),
+        "#[test]\nfn uses_test_msgs() { let _ = ros_env::test_msgs::msg::Basic; }\n",
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let envs = [("AMENT_PREFIX_PATH", prefixes.as_os_str())];
+    let out = cargo_cmd(&app, &["check"], &envs);
+    assert_success(&out, "cargo check without dev-interfaces");
+    let generated = generated_interfaces(&app.join("target"));
+    assert_packages(&generated, &["std_msgs"], &["test_msgs"]);
+
+    let out = cargo_cmd(&app, &["test"], &envs);
+    assert_success(&out, "cargo test with dev-interfaces");
+}
+
+#[test]
+fn virtual_workspace_resolver_1_explains_why_dev_interfaces_leak() {
+    let tmp = TempDir::new("resolver-1-dev-interfaces");
+    let prefix = tmp.path().join("ros");
+    let ws = tmp.path().join("ws");
+    create_std_and_broken_msgs(&prefix);
+
+    // Without `resolver = "2"`, a virtual workspace uses resolver 1, which enables the
+    // features of dev-dependencies in every build.
+    write_file(&ws.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n");
+    write_file(
+        &ws.join("app/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nros-env = {{ path = {ros_env:?} }}\n\n\
+             [dev-dependencies]\nros-env = {{ path = {ros_env:?}, features = [\"dev-interfaces\"] }}\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"std_msgs\"]\n\
+             dev-interfaces = [\"missing_msgs\"]\n",
+            ros_env = ros_env_dir()
+        ),
+    );
+    write_file(&ws.join("app/src/lib.rs"), USES_STD_MSGS);
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let out = cargo_cmd(&ws, &["check"], &[("AMENT_PREFIX_PATH", &prefixes)]);
+    assert_failure_contains(
+        &out,
+        "enables the `dev-interfaces` feature during `cargo build`",
+        "virtual workspace with resolver 1",
     );
 }
 

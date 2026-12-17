@@ -289,11 +289,13 @@ impl CargoMetadata {
     }
 
     /// Return the ids of the packages that the workspace members build and that depend,
-    /// directly or not, on the package `package_id`. Members are left out unless another
+    /// directly or not, on the package `package_id`. With `with_tests`, the members' tests
+    /// are built too, and so their dev-dependencies. Members are left out unless another
     /// member builds them.
     pub(crate) fn dependents_built_by_members(
         &self,
         package_id: &str,
+        with_tests: bool,
     ) -> Result<HashSet<&str>, String> {
         let resolve = self
             .resolve
@@ -312,7 +314,8 @@ impl CargoMetadata {
         };
 
         let members: Vec<&str> = self.workspace_members.iter().map(String::as_str).collect();
-        let (forward_edges, reverse_edges) = resolve.built_edges();
+        let tests_built_for: &[&str] = if with_tests { &members } else { &[] };
+        let (forward_edges, reverse_edges) = resolve.built_edges(tests_built_for);
 
         // Walk down from the members and up from the package.
         let built = reachable(&members, &forward_edges);
@@ -337,6 +340,34 @@ pub(crate) struct CargoPackage {
     /// The package's `[package.metadata]` table.
     #[serde(default)]
     pub(crate) metadata: Option<serde_json::Value>,
+    /// The dependencies the manifest declares, of every kind and for every target.
+    #[serde(default)]
+    pub(crate) dependencies: Vec<CargoDependency>,
+}
+
+impl CargoPackage {
+    /// Return whether the package enables `feature` of the dependency `name` in its
+    /// `[dev-dependencies]`, so only for its tests, examples and benchmarks.
+    pub(crate) fn enables_for_tests(&self, name: &str, feature: &str) -> bool {
+        self.dependencies.iter().any(|dep| {
+            dep.name == name
+                && dep.kind.as_deref() == Some("dev")
+                && dep.features.iter().any(|enabled| enabled == feature)
+        })
+    }
+}
+
+/// A dependency as a package's manifest declares it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct CargoDependency {
+    /// The package name, even when the dependency is renamed.
+    pub(crate) name: String,
+    /// `None` for a normal dependency, else `"dev"` or `"build"`.
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    /// The features the manifest enables on the dependency.
+    #[serde(default)]
+    pub(crate) features: Vec<String>,
 }
 
 /// The resolved dependency graph in the output of `cargo metadata`.
@@ -349,22 +380,29 @@ pub(crate) struct CargoResolve {
 
 impl CargoResolve {
     /// Index the edges that `cargo build` builds, normal and build dependencies, from each
-    /// package to its dependencies and back.
-    fn built_edges(&self) -> (Edges<'_>, Edges<'_>) {
+    /// package to its dependencies and back. The dev-dependency edges of the packages in
+    /// `tests_built_for`, whose tests are built, are added forward only.
+    fn built_edges(&self, tests_built_for: &[&str]) -> (Edges<'_>, Edges<'_>) {
         let mut forward_edges = Edges::new();
         let mut reverse_edges = Edges::new();
 
         for node in &self.nodes {
-            for dep in node.deps.iter().filter(|dep| dep.is_built()) {
+            let tests_built = tests_built_for.contains(&node.id.as_str());
+
+            for dep in &node.deps {
+                if dep.is_built() {
+                    reverse_edges
+                        .entry(dep.pkg.as_str())
+                        .or_default()
+                        .push(node.id.as_str());
+                } else if !tests_built {
+                    continue;
+                }
+
                 forward_edges
                     .entry(node.id.as_str())
                     .or_default()
                     .push(dep.pkg.as_str());
-
-                reverse_edges
-                    .entry(dep.pkg.as_str())
-                    .or_default()
-                    .push(node.id.as_str());
             }
         }
 

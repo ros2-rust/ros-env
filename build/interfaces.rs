@@ -23,7 +23,7 @@ use super::cargo::{
     rerun_if_path_changed, self_manifest_path,
 };
 use ament_rs::{AMENT_PREFIX_PATH_ENV_VAR, search_paths::get_search_paths};
-use cargo_toml::Manifest;
+use cargo_toml::{Manifest, Resolver};
 use serde::Deserialize;
 use serde_json::Value;
 use std::cell::OnceCell;
@@ -37,6 +37,10 @@ pub(crate) const METADATA_TABLE: &str = "ros-env";
 /// The key of the `ros-env` metadata table listing the interfaces a package or
 /// workspace needs.
 pub(crate) const METADATA_KEY: &str = "interfaces";
+/// The key of the `ros-env` metadata table listing the interfaces a package or
+/// workspace needs only for tests. A member using it must enable the `dev-interfaces`
+/// feature of `ros-env` in its `[dev-dependencies]`.
+pub(crate) const DEV_METADATA_KEY: &str = "dev-interfaces";
 /// Names the interface packages to include. It takes precedence over what the consuming
 /// workspace declares.
 pub(crate) const ROS_ENV_INTERFACES_ENV_VAR: &str = "ROS_ENV_INTERFACES";
@@ -655,6 +659,13 @@ pub(crate) struct WorkspaceRequests {
     local_manifests: Vec<PathBuf>,
     /// What the workspace and its dependencies declare.
     requests: InterfaceRequests,
+    /// Whether the workspace declares anything, `dev-interfaces` included.
+    declares: bool,
+    /// Whether this is a build of tests, which includes `dev-interfaces` and what the
+    /// members' dev-dependencies declare.
+    include_dev_interfaces: bool,
+    /// Whether `dev-interfaces` were added to the requests.
+    has_dev_requests: bool,
     /// Whether what the dependencies declare was added, which makes the lockfile worth
     /// watching too.
     dependencies_added: bool,
@@ -664,8 +675,10 @@ impl WorkspaceRequests {
     /// Read what the consuming workspace and its dependencies declare, or return why it is
     /// not selected. Once the workspace has opted in by declaring interfaces itself,
     /// problems are errors. Returns warnings for metadata keys this `ros-env` does not
-    /// know.
-    pub(crate) fn load() -> Result<(Self, Vec<String>), SelectionError> {
+    /// know. The members' `dev-interfaces` count when `include_dev_interfaces` is set.
+    pub(crate) fn load(
+        include_dev_interfaces: bool,
+    ) -> Result<(Self, Vec<String>), SelectionError> {
         let workspace = ConsumerWorkspace::locate()?.ok_or(Fallback::Unlocated)?;
 
         let metadata = match workspace.load_manifests() {
@@ -680,10 +693,10 @@ impl WorkspaceRequests {
             return Err(Fallback::Unlocated.into());
         }
 
-        let mut requests = Self::from_metadata(&metadata)?;
+        let mut requests = Self::from_metadata(&metadata, include_dev_interfaces)?;
 
         // A workspace that declares nothing gets everything, as before selection existed.
-        if requests.requests().is_empty() {
+        if !requests.declares() {
             requests.rerun_if_declarations_change();
 
             return Err(Fallback::NothingDeclared.into());
@@ -697,38 +710,66 @@ impl WorkspaceRequests {
     }
 
     /// Collect the interfaces declared in `[workspace.metadata.ros-env]` and in the
-    /// `[package.metadata.ros-env]` of every workspace member.
+    /// `[package.metadata.ros-env]` of every workspace member, `dev-interfaces` included with
+    /// `include_dev_interfaces`.
     ///
     /// Needs only `cargo metadata --no-deps`, so it is cheap enough to tell whether the
     /// workspace opted in to selection at all.
-    pub(crate) fn from_metadata(metadata: &CargoMetadata) -> Result<Self, String> {
-        let mut requests = InterfaceRequests::default();
+    pub(crate) fn from_metadata(
+        metadata: &CargoMetadata,
+        include_dev_interfaces: bool,
+    ) -> Result<Self, String> {
+        let mut workspace = Self {
+            workspace_root: metadata.workspace_root.clone(),
+            local_manifests: Vec::new(),
+            requests: InterfaceRequests::default(),
+            declares: false,
+            include_dev_interfaces,
+            has_dev_requests: false,
+            dependencies_added: false,
+        };
 
-        let workspace = RosEnvMetadata::parse(
+        let declared = RosEnvMetadata::parse(
             metadata.metadata.as_ref(),
             &format!("`[workspace.metadata.{METADATA_TABLE}]`"),
         )?;
 
-        for interface in workspace.interfaces {
-            requests.add_required(interface, "the workspace");
-        }
-
-        let mut local_manifests = Vec::new();
+        workspace.add_declared(declared, "the workspace");
 
         // Then what each member declares in its own manifest.
         for pkg in metadata.members() {
-            local_manifests.push(pkg.manifest_path.clone());
-
-            for interface in RosEnvMetadata::of_package(pkg)?.interfaces {
-                requests.add_required(interface, &pkg.name);
-            }
+            workspace.add_member(pkg)?;
         }
 
-        Ok(Self {
-            workspace_root: metadata.workspace_root.clone(),
-            local_manifests,
-            requests,
-            dependencies_added: false,
+        Ok(workspace)
+    }
+
+    /// Return whether the workspace declares interfaces and so opted in to selection.
+    ///
+    /// A workspace declaring only `dev-interfaces` opts in too, also for the builds that
+    /// leave them out.
+    pub(crate) fn declares(&self) -> bool {
+        self.declares
+    }
+
+    /// Explain why a build that is not for tests may include `dev-interfaces`.
+    fn dev_interfaces_note(&self) -> Option<String> {
+        let manifest = self.workspace_root.join("Cargo.toml");
+
+        let virtual_resolver_v1 = Manifest::from_path(&manifest).is_ok_and(|manifest| {
+            manifest.package.is_none()
+                && manifest.workspace.is_some_and(|workspace| {
+                    matches!(workspace.resolver, None | Some(Resolver::V1))
+                })
+        });
+
+        (self.has_dev_requests && virtual_resolver_v1).then(|| {
+            format!(
+                "note: the virtual workspace `{}` does not set `resolver = \"2\"`, so Cargo \
+                 enables the `dev-interfaces` feature during `cargo build` as well as \
+                 `cargo test`. Add `resolver = \"2\"` under `[workspace]`.",
+                manifest.display()
+            )
         })
     }
 
@@ -738,7 +779,12 @@ impl WorkspaceRequests {
         &self,
         registry: &InterfaceRegistry,
     ) -> Result<(InterfaceSelection, Vec<String>), String> {
-        registry.resolve(self.requests())
+        registry
+            .resolve(self.requests())
+            .map_err(|err| match self.dev_interfaces_note() {
+                Some(note) => format!("{err}\n{note}"),
+                None => err,
+            })
     }
 
     /// Return the workspace root as Cargo reported it.
@@ -786,9 +832,10 @@ impl WorkspaceRequests {
     /// `ros-env` has the package id `ros_env_id`.
     ///
     /// Only packages that depend on this `ros-env`, directly or not, and that are built
-    /// for the members count. Dev-dependencies are not built by `cargo build`, so they
-    /// do not. Packages that only count once non-default features are enabled make
-    /// optional requests. Returns warnings for metadata keys this `ros-env` does not know.
+    /// for the members count. The members' dev-dependencies only count when building
+    /// tests. Packages that only count once non-default features are enabled make
+    /// optional requests. The `dev-interfaces` of dependencies never count. Returns
+    /// warnings for metadata keys this `ros-env` does not know.
     pub(crate) fn add_dependency_requests(
         &mut self,
         default_graph: &CargoMetadata,
@@ -799,8 +846,9 @@ impl WorkspaceRequests {
         // out crates using a semver-incompatible `ros-env`, which builds its own set. What
         // counts with default features is required, and what only counts with every feature
         // enabled is optional.
-        let required = default_graph.dependents_built_by_members(ros_env_id)?;
-        let declaring = all_features_graph.dependents_built_by_members(ros_env_id)?;
+        let dev = self.include_dev_interfaces;
+        let required = default_graph.dependents_built_by_members(ros_env_id, dev)?;
+        let declaring = all_features_graph.dependents_built_by_members(ros_env_id, dev)?;
 
         let members: HashSet<&str> = all_features_graph
             .workspace_members
@@ -862,6 +910,51 @@ impl WorkspaceRequests {
 
         for path in watched {
             rerun_if_path_changed(path);
+        }
+    }
+
+    /// Add what the workspace member `pkg` declares in its own manifest, which is watched.
+    /// Fails when it declares `dev-interfaces` without enabling the `dev-interfaces`
+    /// feature of `ros-env` for its tests.
+    fn add_member(&mut self, pkg: &CargoPackage) -> Result<(), String> {
+        self.local_manifests.push(pkg.manifest_path.clone());
+        let declared = RosEnvMetadata::of_package(pkg)?;
+
+        // Enabling the feature for a normal dependency would add the `dev-interfaces` to
+        // every build, so only `[dev-dependencies]` count.
+        if !declared.dev_interfaces.is_empty()
+            && !pkg.enables_for_tests("ros-env", DEV_METADATA_KEY)
+        {
+            return Err(format!(
+                "`{}` declares `{DEV_METADATA_KEY}` in `[package.metadata.{METADATA_TABLE}]` \
+                 but does not enable the `{DEV_METADATA_KEY}` feature of `ros-env` for its \
+                 tests. Add it under `[dev-dependencies]`:\n\n    \
+                 [dev-dependencies]\n    \
+                 ros-env = {{ version = \"...\", features = [\"{DEV_METADATA_KEY}\"] }}",
+                pkg.name
+            ));
+        }
+
+        self.add_declared(declared, &pkg.name);
+
+        Ok(())
+    }
+
+    /// Add the interfaces of one declaration by `requester`, and its `dev-interfaces` too
+    /// when building tests.
+    fn add_declared(&mut self, declared: RosEnvMetadata, requester: &str) {
+        self.declares |= !declared.interfaces.is_empty() || !declared.dev_interfaces.is_empty();
+
+        for interface in declared.interfaces {
+            self.requests.add_required(interface, requester);
+        }
+
+        if self.include_dev_interfaces {
+            self.has_dev_requests |= !declared.dev_interfaces.is_empty();
+
+            for interface in declared.dev_interfaces {
+                self.requests.add_required(interface, requester);
+            }
         }
     }
 }
@@ -985,6 +1078,9 @@ impl InterfaceRequests {
 struct RosEnvMetadata {
     /// The interface packages the package or workspace needs.
     interfaces: Vec<String>,
+    /// Only for building tests, see [`DEV_METADATA_KEY`].
+    #[serde(rename = "dev-interfaces")]
+    dev_interfaces: Vec<String>,
     /// The marker on generated interface crates themselves.
     #[serde(rename = "include")]
     _include: Option<bool>,
@@ -997,15 +1093,20 @@ impl RosEnvMetadata {
         Self::parse(pkg.metadata.as_ref(), &Self::package_table(&pkg.name))
     }
 
-    /// Parse the `ros-env` table in the manifest of the dependency `pkg`. Keys this
-    /// `ros-env` does not know are left out with a warning, which is returned, since a
-    /// newer `ros-env` may support them.
+    /// Parse the `ros-env` table in the manifest of the dependency `pkg`, without its
+    /// `dev-interfaces`. Keys this `ros-env` does not know are left out with a warning,
+    /// which is returned, since a newer `ros-env` may support them.
     fn of_dependency(pkg: &CargoPackage) -> Result<(Self, Option<String>), String> {
         let declaration = Self::package_table(&pkg.name);
         let mut warning = None;
 
         let metadata = pkg.metadata.as_ref().map(|metadata| {
-            let (known, unknown) = Self::without_unknown_keys(metadata);
+            let (mut known, unknown) = Self::without_unknown_keys(metadata);
+
+            // Only for the dependency's own tests, so not even checked.
+            if let Some(table) = known.get_mut(METADATA_TABLE).and_then(Value::as_object_mut) {
+                table.remove(DEV_METADATA_KEY);
+            }
 
             if !unknown.is_empty() {
                 warning = Some(format!(
@@ -1045,6 +1146,14 @@ impl RosEnvMetadata {
             })
             .collect::<Result<_, _>>()?;
 
+        parsed.dev_interfaces = parsed
+            .dev_interfaces
+            .iter()
+            .map(|interface| {
+                validated_interface(interface, &format!("{declaration} `{DEV_METADATA_KEY}`"))
+            })
+            .collect::<Result<_, _>>()?;
+
         Ok(parsed)
     }
 
@@ -1072,7 +1181,7 @@ impl RosEnvMetadata {
 }
 
 /// The keys [`RosEnvMetadata`] accepts.
-const KNOWN_METADATA_KEYS: &[&str] = &[METADATA_KEY, "include"];
+const KNOWN_METADATA_KEYS: &[&str] = &[METADATA_KEY, DEV_METADATA_KEY, "include"];
 
 /// An installed crate discovered at `<prefix>/share/<package>/rust/Cargo.toml`.
 struct InstalledCrate {

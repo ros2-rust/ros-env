@@ -91,6 +91,29 @@ fn compiles_links_and_runs_real_generated_msg_srv_action_selected_and_everything
         installed_interface_packages(&ament_prefix_path),
         "cargo test should include every installed interface package"
     );
+
+    // 3. Declaring interfaces in `Cargo.toml`: `cargo build` includes only what is
+    //    declared, and `cargo test` adds the `dev-interfaces` the tests use.
+    let declarations = with_ros_env_path(
+        include_str!("fixtures/ros_e2e_consumer/declarations.toml.in"),
+        &ros_env,
+    );
+
+    write_file(
+        &app.join("Cargo.toml"),
+        &format!("{manifest}\n{declarations}"),
+    );
+
+    let run_declared = |command: &str| cargo_cmd(&app, &[command], &sourced);
+    assert_success(&run_declared("build"), "cargo build declaring interfaces");
+
+    let generated = generated_interfaces(&app.join("target"));
+    assert_packages(&generated, &["example_interfaces"], &["test_msgs"]);
+
+    assert_success(
+        &run_declared("test"),
+        "cargo test with dev-interfaces against real ROS 2",
+    );
 }
 
 /// `template`, a file of the consumer fixture, with `@ROS_ENV@` replaced by the path to
