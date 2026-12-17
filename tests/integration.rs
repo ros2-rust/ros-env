@@ -724,3 +724,285 @@ fn dependency_declarations_count_once_the_workspace_declares() {
     let out = cargo_cmd(&app, &["check"], &envs);
     assert_failure_contains(&out, "INVALID", "library declarations alone");
 }
+
+#[test]
+fn plain_cargo_build_finds_the_workspace_from_out_dir() {
+    let tmp = TempDir::new("inferred");
+    let prefix = tmp.path().join("ros");
+    let app = tmp.path().join("app");
+    create_std_and_broken_msgs(&prefix);
+    write_declaring_app(&app, "app", &["std_msgs"], USES_STD_MSGS);
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let out = cargo_cmd(&app, &["check"], &[("AMENT_PREFIX_PATH", &prefixes)]);
+    assert_success(&out, "declaring package without CARGO_WORKSPACE_DIR");
+}
+
+#[test]
+fn external_target_dir_falls_back_to_all_marked_packages_with_warning() {
+    let tmp = TempDir::new("external-target-fallback");
+    let prefix = tmp.path().join("ros");
+    let app = tmp.path().join("app");
+    let external_target = tmp.path().join("outside_target");
+
+    create_mock_interface_crate(
+        &prefix,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Bool;\n",
+        "pub struct Bool;\n",
+    );
+    // Non-interface package must be ignored by fallback
+    create_mock_interface_crate(&prefix, "rclrs", false, &[], "INVALID RUST {{{", "");
+
+    write_file(
+        &app.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nros-env = {{ path = {:?} }}\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"std_msgs\"]\n",
+            ros_env_dir()
+        ),
+    );
+    write_file(
+        &app.join("src/lib.rs"),
+        "pub fn b() -> ros_env::std_msgs::msg::Bool { ros_env::std_msgs::msg::Bool }\n",
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let out = cargo_cmd(
+        &app,
+        &["check", "--target-dir", external_target.to_str().unwrap()],
+        &[("AMENT_PREFIX_PATH", &prefixes)],
+    );
+    assert_success(&out, "external target dir fallback");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("CARGO_WORKSPACE_DIR"),
+        "expected fallback warning mentioning CARGO_WORKSPACE_DIR, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn broken_ancestor_cargo_toml_above_external_target_dir_falls_back() {
+    let tmp = TempDir::new("broken-ancestor");
+    let prefix = tmp.path().join("ros");
+    let outer = tmp.path().join("outer");
+    let app = tmp.path().join("app");
+
+    create_mock_interface_crate(
+        &prefix,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Bool;\n",
+        "pub struct Bool;\n",
+    );
+
+    // Deliberately invalid Cargo.toml sitting above external target directories
+    // (while `app` itself lives in a sibling directory so outer Cargo ignores `outer/`).
+    write_file(&outer.join("Cargo.toml"), "key =\n");
+
+    write_file(
+        &app.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nros-env = {{ path = {:?} }}\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"std_msgs\"]\n",
+            ros_env_dir()
+        ),
+    );
+    write_file(
+        &app.join("src/lib.rs"),
+        "pub fn b() -> ros_env::std_msgs::msg::Bool { ros_env::std_msgs::msg::Bool }\n",
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+
+    // Two levels below broken outer/Cargo.toml
+    let tgt_deep = outer.join("mid/tgt");
+    let out = cargo_cmd(
+        &app,
+        &["check", "--target-dir", tgt_deep.to_str().unwrap()],
+        &[("AMENT_PREFIX_PATH", &prefixes)],
+    );
+    assert_success(
+        &out,
+        "fallback with broken Cargo.toml two levels above target dir",
+    );
+
+    // Directly inside outer/ (one level below broken outer/Cargo.toml)
+    let tgt_direct = outer.join("tgt");
+    let out = cargo_cmd(
+        &app,
+        &["check", "--target-dir", tgt_direct.to_str().unwrap()],
+        &[("AMENT_PREFIX_PATH", &prefixes)],
+    );
+    assert_success(
+        &out,
+        "fallback with broken Cargo.toml directly above target dir",
+    );
+}
+
+#[test]
+fn root_package_workspace_includes_sibling_member_interfaces() {
+    let tmp = TempDir::new("root-pkg-ws");
+    let prefix = tmp.path().join("ros");
+    let ws = tmp.path().join("ws");
+
+    create_mock_interface_crate(
+        &prefix,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Empty;\n",
+        "pub struct Empty;\n",
+    );
+    create_mock_interface_crate(
+        &prefix,
+        "sensor_msgs",
+        true,
+        &[],
+        "pub struct Imu;\n",
+        "pub struct Imu;\n",
+    );
+
+    let ros_env = ros_env_dir();
+    write_file(
+        &ws.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [workspace]\nmembers = [\"tool\"]\n\n\
+             [dependencies]\nros-env = {{ path = {:?} }}\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"std_msgs\"]\n",
+            ros_env
+        ),
+    );
+    write_file(
+        &ws.join("src/lib.rs"),
+        "pub fn e() -> ros_env::std_msgs::msg::Empty { ros_env::std_msgs::msg::Empty }\n",
+    );
+
+    write_file(
+        &ws.join("tool/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nros-env = {{ path = {:?} }}\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"sensor_msgs\"]\n",
+            ros_env
+        ),
+    );
+    write_file(
+        &ws.join("tool/src/lib.rs"),
+        "pub fn imu() -> ros_env::sensor_msgs::msg::Imu { ros_env::sensor_msgs::msg::Imu }\n",
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+
+    // 1. In-tree OUT_DIR build of sibling member `tool` must include `sensor_msgs`.
+    let out = cargo_cmd(
+        &ws,
+        &["check", "-p", "tool"],
+        &[("AMENT_PREFIX_PATH", &prefixes)],
+    );
+    assert_success(&out, "cargo check -p tool in root-package workspace");
+
+    // 2. Explicit CARGO_WORKSPACE_DIR pointing at workspace root must also include `tool`.
+    let out = cargo_cmd(
+        &ws,
+        &["check", "-p", "tool"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("CARGO_WORKSPACE_DIR", ws.as_os_str()),
+        ],
+    );
+    assert_success(
+        &out,
+        "cargo check -p tool with CARGO_WORKSPACE_DIR at root-package workspace root",
+    );
+}
+
+#[test]
+fn member_cargo_config_patch_below_workspace_root_errors_instead_of_silent_fallback() {
+    let tmp = TempDir::new("sub-config-patch");
+    let prefix = tmp.path().join("ros");
+    let ws = tmp.path().join("ws");
+    let fake_itoa = tmp.path().join("fake_itoa");
+
+    create_mock_interface_crate(
+        &prefix,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Empty;\n",
+        "pub struct Empty;\n",
+    );
+    create_mock_interface_crate(
+        &prefix,
+        "extra_msgs",
+        true,
+        &[],
+        "pub struct Extra;\n",
+        "pub struct Extra;\n",
+    );
+
+    // Local crate overriding `itoa` via `[patch.crates-io]` inside member `m/.cargo/config.toml`.
+    write_file(
+        &fake_itoa.join("Cargo.toml"),
+        "[package]\nname = \"itoa\"\nversion = \"1.0.99\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &fake_itoa.join("src/lib.rs"),
+        "pub struct Buffer;\nimpl Buffer { pub fn new() -> Self { Self } pub fn format<T>(&mut self, _: T) -> &str { \"\" } }\n",
+    );
+
+    let ros_env = ros_env_dir();
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        &ws.join("m/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\n\
+             ros-env = {{ path = {:?} }}\n\
+             itoa = \"1.0.99\"\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"std_msgs\"]\n",
+            ros_env
+        ),
+    );
+    write_file(
+        &ws.join("m/.cargo/config.toml"),
+        &format!("[patch.crates-io]\nitoa = {{ path = {:?} }}\n", fake_itoa),
+    );
+    write_file(
+        &ws.join("m/src/lib.rs"),
+        "pub fn e() -> ros_env::std_msgs::msg::Empty { ros_env::std_msgs::msg::Empty }\n",
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let member_dir = ws.join("m");
+
+    // Building from `ws/m` without CARGO_WORKSPACE_DIR: `ws/Cargo.lock` contains this
+    // `ros-env`, so metadata failing `--locked` (because `m/.cargo/config.toml` is below
+    // `ws/`) MUST fail loudly with the config hint rather than silently falling back!
+    let out = cargo_cmd(&member_dir, &["check"], &[("AMENT_PREFIX_PATH", &prefixes)]);
+    assert_failure_contains(
+        &out,
+        "`.cargo/config.toml` further down",
+        "member-level .cargo/config.toml patch must fail loudly instead of silent fallback",
+    );
+
+    // Following the hint (pointing CARGO_WORKSPACE_DIR at `ws/m`) succeeds cleanly!
+    let out_fixed = cargo_cmd(
+        &member_dir,
+        &["check"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("CARGO_WORKSPACE_DIR", member_dir.as_os_str()),
+        ],
+    );
+    assert_success(&out_fixed, "cargo check with CARGO_WORKSPACE_DIR at ws/m");
+}

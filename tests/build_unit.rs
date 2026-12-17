@@ -371,14 +371,14 @@ fn ros_env_package_id_finds_this_ros_env_in_the_graph() {
             { "id": "ros-env", "name": "ros-env", "manifest_path": ros_env },
         ],
         "workspace_members": ["app"],
-        "workspace_root": tmp.path().join("app"),
+        "workspace_root": tmp.path().join("app"), "target_directory": "/ws/target",
     }));
     assert_eq!(graph.ros_env_package_id(&ros_env), Ok("ros-env".to_owned()));
 
     let unrelated = parse_metadata(json!({
         "packages": [{ "id": "app", "name": "app", "manifest_path": app }],
         "workspace_members": ["app"],
-        "workspace_root": tmp.path().join("app"),
+        "workspace_root": tmp.path().join("app"), "target_directory": "/ws/target",
     }));
     let err = unrelated.ros_env_package_id(&ros_env).unwrap_err();
     assert!(
@@ -402,7 +402,7 @@ fn extract_collects_workspace_and_member_declarations() {
             { "id": "c", "name": "c", "manifest_path": "/ws/c/Cargo.toml" },
         ],
         "workspace_members": ["a", "b", "c"],
-        "workspace_root": "/ws",
+        "workspace_root": "/ws", "target_directory": "/ws/target",
         "metadata": { "ros-env": { "interfaces": ["sensor_msgs"] } },
     }));
 
@@ -426,7 +426,7 @@ fn extract_collects_workspace_and_member_declarations() {
     let undeclared = parse_metadata(json!({
         "packages": [{ "id": "c", "name": "c", "manifest_path": "/ws/c/Cargo.toml" }],
         "workspace_members": ["c"],
-        "workspace_root": "/ws",
+        "workspace_root": "/ws", "target_directory": "/ws/target",
     }));
     assert!(
         WorkspaceRequests::from_metadata(&undeclared)
@@ -445,7 +445,7 @@ fn extract_rejects_unknown_metadata_keys_and_invalid_names() {
                 "metadata": { "ros-env": ros_env },
             }],
             "workspace_members": ["a"],
-            "workspace_root": "/ws",
+            "workspace_root": "/ws", "target_directory": "/ws/target",
         }))
     };
 
@@ -474,7 +474,7 @@ fn dependency_declarations_follow_the_graph_to_this_ros_env() {
             "metadata": declares(&["std_msgs"]),
         }],
         "workspace_members": ["app"],
-        "workspace_root": "/ws",
+        "workspace_root": "/ws", "target_directory": "/ws/target",
     }));
     let graph = parse_metadata(json!({
         "packages": [
@@ -512,7 +512,7 @@ fn dependency_declarations_follow_the_graph_to_this_ros_env() {
             { "id": "ros-env-old", "name": "ros-env", "manifest_path": "/reg/old/Cargo.toml" },
         ],
         "workspace_members": ["app"],
-        "workspace_root": "/ws",
+        "workspace_root": "/ws", "target_directory": "/ws/target",
         "resolve": { "nodes": [
             { "id": "app", "deps": [
                 { "pkg": "ros-env", "dep_kinds": [{ "kind": null }] },
@@ -554,4 +554,128 @@ fn dependency_declarations_follow_the_graph_to_this_ros_env() {
         warnings[0].contains("`future-key`") && warnings[0].contains("in `rclrs`"),
         "{warnings:?}"
     );
+}
+
+#[test]
+fn out_dir_old_layout_finds_workspace_root() {
+    let tmp = TempDir::new("old-layout");
+    let ws = tmp.path().join("ws");
+    write_file(&ws.join("Cargo.toml"), "[workspace]\n");
+    let out_dir = ws.join("target/debug/build/ros-env-abcdef123456/out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    assert_eq!(ConsumerWorkspace::root_from_out_dir(&out_dir), Some(ws));
+}
+
+#[test]
+fn out_dir_target_triple_layout_finds_workspace_root() {
+    let tmp = TempDir::new("triple-layout");
+    let ws = tmp.path().join("ws");
+    write_file(&ws.join("Cargo.toml"), "[workspace]\n");
+    let out_dir = ws.join("target/x86_64-unknown-linux-gnu/release/build/ros-env-abcdef/out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    assert_eq!(ConsumerWorkspace::root_from_out_dir(&out_dir), Some(ws));
+}
+
+#[test]
+fn out_dir_new_build_dir_layout_finds_workspace_root() {
+    let tmp = TempDir::new("new-layout");
+    let ws = tmp.path().join("ws");
+    write_file(&ws.join("Cargo.toml"), "[workspace]\n");
+    let out_dir = ws.join("target/debug/build/ros-env/abcdef123456/out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    assert_eq!(ConsumerWorkspace::root_from_out_dir(&out_dir), Some(ws));
+}
+
+#[test]
+fn out_dir_inside_directory_named_build_finds_workspace_root() {
+    let tmp = TempDir::new("ws-named-build");
+    let ws = tmp.path().join("build/my_ws");
+    write_file(&ws.join("Cargo.toml"), "[workspace]\n");
+    let out_dir = ws.join("target/debug/build/ros-env-abcdef/out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    assert_eq!(ConsumerWorkspace::root_from_out_dir(&out_dir), Some(ws));
+}
+
+#[test]
+fn out_dir_without_out_leaf_or_without_manifest_returns_none() {
+    let tmp = TempDir::new("no-manifest");
+    let not_out = tmp.path().join("target/debug/build/ros-env-abc/not_out");
+    fs::create_dir_all(&not_out).unwrap();
+    assert_eq!(ConsumerWorkspace::root_from_out_dir(&not_out), None);
+
+    let external = tmp.path().join("external/debug/build/ros-env-abc/out");
+    fs::create_dir_all(&external).unwrap();
+    assert_eq!(ConsumerWorkspace::root_from_out_dir(&external), None);
+}
+
+#[test]
+fn out_dir_does_not_walk_past_target_dir_into_unrelated_ancestor_manifest() {
+    let tmp = TempDir::new("bounded-walk");
+    let outer = tmp.path().join("outer");
+    write_file(&outer.join("Cargo.toml"), "key =\n");
+    let deep_target_out = outer.join("mid/tgt/debug/build/ros-env-abc/out");
+    fs::create_dir_all(&deep_target_out).unwrap();
+
+    // Must not walk past `mid/tgt` up to `outer/Cargo.toml`.
+    assert_eq!(ConsumerWorkspace::root_from_out_dir(&deep_target_out), None);
+
+    // Custom in-tree target dir with CACHEDIR.TAG directly under workspace IS recognized.
+    let ws = tmp.path().join("custom_ws");
+    write_file(&ws.join("Cargo.toml"), "[workspace]\n");
+    write_file(
+        &ws.join("custom_build/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    let custom_out = ws.join("custom_build/debug/build/ros-env-abc/out");
+    fs::create_dir_all(&custom_out).unwrap();
+    assert_eq!(ConsumerWorkspace::root_from_out_dir(&custom_out), Some(ws));
+}
+
+#[test]
+fn locate_workspace_rejects_relative_and_missing_override() {
+    let err = ConsumerWorkspace::locate_from(Some(OsStr::new(".")), None).unwrap_err();
+    assert!(err.contains("relative"), "got: {err}");
+
+    let tmp = TempDir::new("missing-toml");
+    let err = ConsumerWorkspace::locate_from(Some(tmp.path().as_os_str()), None).unwrap_err();
+    assert!(err.contains("Cargo.toml"), "got: {err}");
+}
+
+#[test]
+fn locate_workspace_returns_none_when_out_dir_outside_workspace() {
+    let tmp = TempDir::new("unknown-out");
+    let external = tmp.path().join("isolated/debug/build/ros-env-123/out");
+    fs::create_dir_all(&external).unwrap();
+
+    let loc = ConsumerWorkspace::locate_from(None, Some(&external)).unwrap();
+    assert!(loc.is_none());
+}
+
+#[test]
+fn builds_into_prefers_build_directory_over_target_directory() {
+    let tmp = TempDir::new("builds-into");
+    let ws = tmp.path().join("ws");
+    let out_dir = ws.join("target/debug/build/ros-env-abc/out");
+    let build_dir_out = ws.join("build-dir/debug/build/ros-env-abc/out");
+
+    let metadata = |build_directory: Option<PathBuf>| {
+        parse_metadata(json!({
+            "packages": [],
+            "workspace_members": [],
+            "workspace_root": ws,
+            "target_directory": ws.join("target"),
+            "build_directory": build_directory,
+        }))
+    };
+
+    assert!(metadata(None).builds_into(&out_dir));
+    assert!(!metadata(None).builds_into(&tmp.path().join("elsewhere/out")));
+
+    let separate = metadata(Some(ws.join("build-dir")));
+    assert!(separate.builds_into(&build_dir_out));
+    assert!(!separate.builds_into(&out_dir));
 }

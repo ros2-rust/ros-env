@@ -45,20 +45,48 @@ pub(crate) fn self_manifest_path() -> PathBuf {
         .join("Cargo.toml")
 }
 
-/// The consuming Cargo workspace, which `CARGO_WORKSPACE_DIR` names.
+/// The consuming Cargo workspace, which `CARGO_WORKSPACE_DIR` names or `OUT_DIR` suggests.
+#[derive(Debug)]
 pub(crate) struct ConsumerWorkspace {
     /// The directory of the workspace's `Cargo.toml`.
     root: PathBuf,
+    /// The `OUT_DIR` the root was inferred from, `None` when `CARGO_WORKSPACE_DIR` names
+    /// it. Such a guess still has to be checked with [`Self::is_built_by`].
+    guessed_from: Option<PathBuf>,
 }
 
 impl ConsumerWorkspace {
-    /// Locate the consuming workspace from `CARGO_WORKSPACE_DIR`.
+    /// Locate the consuming workspace from `CARGO_WORKSPACE_DIR` or `OUT_DIR`.
     ///
-    /// Returns `None` when it is unset or empty.
+    /// Returns `None` when neither locates it, as with `cargo install`, a global
+    /// `CARGO_TARGET_DIR` or an external `--target-dir`.
     pub(crate) fn locate() -> Result<Option<Self>, String> {
-        let root = Self::explicit_dir(env::var_os(CARGO_WORKSPACE_DIR_ENV_VAR).as_deref())?;
+        let env_override = env::var_os(CARGO_WORKSPACE_DIR_ENV_VAR);
+        let out_dir = env::var_os("OUT_DIR").map(PathBuf::from);
 
-        Ok(root.map(|root| Self { root }))
+        Self::locate_from(env_override.as_deref(), out_dir.as_deref())
+    }
+
+    /// Locate the consuming workspace from the values of `CARGO_WORKSPACE_DIR` and
+    /// `OUT_DIR`, preferring `CARGO_WORKSPACE_DIR`. Takes them as arguments so tests can
+    /// pass their own.
+    pub(crate) fn locate_from(
+        env_override: Option<&OsStr>,
+        out_dir: Option<&Path>,
+    ) -> Result<Option<Self>, String> {
+        if let Some(root) = Self::explicit_dir(env_override)? {
+            return Ok(Some(Self {
+                root,
+                guessed_from: None,
+            }));
+        }
+
+        Ok(out_dir.and_then(|out_dir| {
+            Some(Self {
+                root: Self::root_from_out_dir(out_dir)?,
+                guessed_from: Some(out_dir.to_path_buf()),
+            })
+        }))
     }
 
     /// Read the consuming workspace's directory from the value of `CARGO_WORKSPACE_DIR`.
@@ -96,6 +124,67 @@ impl ConsumerWorkspace {
         Ok(Some(root))
     }
 
+    /// Derive a candidate workspace root from Cargo's build-script output directory.
+    ///
+    /// The walk is bounded strictly to the directory immediately above Cargo's target/build
+    /// directory (`<ws>/<target>/<profile>/build` or `<ws>/<target>/<triple>/<profile>/build`),
+    /// requiring `<target>` to be named `target` or contain `CACHEDIR.TAG`. This prevents an
+    /// external `--target-dir` from walking upward into an unrelated ancestor `Cargo.toml`.
+    pub(crate) fn root_from_out_dir(out_dir: &Path) -> Option<PathBuf> {
+        if out_dir.file_name() != Some(OsStr::new("out")) {
+            return None;
+        }
+
+        // `OUT_DIR` sits under a directory named `build` inside Cargo's target/build dir:
+        //
+        //   <ws>/<target>/<profile>/build/<pkg>-<hash>/out
+        //   <ws>/<target>/<triple>/<profile>/build/<pkg>-<hash>/out
+        //   <ws>/<target>/<profile>/build/<pkg>/<hash>/out       (build-dir-new-layout)
+        //
+        // Find the nearest `build` ancestor above `out`, then inspect only the two valid
+        // depths above it (3 without `<triple>`, 4 with `<triple>`).
+        let build_dir = out_dir
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| ancestor.file_name() == Some(OsStr::new("build")))?;
+
+        for depth in [3, 4] {
+            let Some(target_dir) = build_dir.ancestors().nth(depth - 1) else {
+                continue;
+            };
+
+            let is_cargo_target_dir = target_dir.file_name() == Some(OsStr::new("target"))
+                || target_dir.join("CACHEDIR.TAG").is_file();
+
+            if !is_cargo_target_dir {
+                continue;
+            }
+
+            if let Some(candidate) = build_dir.ancestors().nth(depth) {
+                if candidate.join("Cargo.toml").is_file() {
+                    return Some(candidate.to_path_buf());
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Return whether the root was guessed from `OUT_DIR` rather than named by
+    /// `CARGO_WORKSPACE_DIR`.
+    pub(crate) fn is_guess(&self) -> bool {
+        self.guessed_from.is_some()
+    }
+
+    /// Return whether `metadata`, read from the workspace, shows it builds into the
+    /// `OUT_DIR` its root was guessed from, which confirms the guess. A named root needs no
+    /// confirmation.
+    pub(crate) fn is_built_by(&self, metadata: &CargoMetadata) -> bool {
+        self.guessed_from
+            .as_deref()
+            .is_none_or(|out_dir| metadata.builds_into(out_dir))
+    }
+
     /// Read the workspace's own manifests, without resolving any dependency.
     ///
     /// This needs neither the network nor a lockfile, and cannot fail on a dependency that
@@ -128,6 +217,11 @@ pub(crate) struct CargoMetadata {
     pub(crate) workspace_members: Vec<String>,
     /// The directory of the workspace's root `Cargo.toml`.
     pub(crate) workspace_root: PathBuf,
+    /// The directory the workspace builds into.
+    pub(crate) target_directory: PathBuf,
+    /// Reported by Cargo versions that support a separate `build.build-dir`.
+    #[serde(default)]
+    pub(crate) build_directory: Option<PathBuf>,
     /// The workspace's `[workspace.metadata]` table.
     #[serde(default)]
     pub(crate) metadata: Option<serde_json::Value>,
@@ -172,6 +266,17 @@ impl CargoMetadata {
             self.workspace_root.display(),
             self_manifest_path.display()
         ))
+    }
+
+    /// Return whether `out_dir` lies inside the directory the workspace builds into, which
+    /// confirms that a root inferred from `OUT_DIR` is the workspace being built.
+    pub(crate) fn builds_into(&self, out_dir: &Path) -> bool {
+        let build_dir = self
+            .build_directory
+            .as_deref()
+            .unwrap_or(&self.target_directory);
+
+        canonical_or_self(out_dir).starts_with(canonical_or_self(build_dir))
     }
 
     /// Return the ids of the packages that the workspace members build and that depend,

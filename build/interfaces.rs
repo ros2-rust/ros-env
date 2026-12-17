@@ -19,7 +19,8 @@
 //!   `ros_env` exposes, combining the location and the dependencies for codegen.
 
 use super::cargo::{
-    CargoMetadata, CargoPackage, ConsumerWorkspace, rerun_if_path_changed, self_manifest_path,
+    CARGO_WORKSPACE_DIR_ENV_VAR, CargoMetadata, CargoPackage, ConsumerWorkspace,
+    rerun_if_path_changed, self_manifest_path,
 };
 use ament_rs::{AMENT_PREFIX_PATH_ENV_VAR, search_paths::get_search_paths};
 use cargo_toml::Manifest;
@@ -615,7 +616,19 @@ impl WorkspaceRequests {
     /// know.
     pub(crate) fn load() -> Result<(Self, Vec<String>), SelectionError> {
         let workspace = ConsumerWorkspace::locate()?.ok_or(Fallback::Unlocated)?;
-        let metadata = workspace.load_manifests().map_err(Fallback::Unreadable)?;
+
+        let metadata = match workspace.load_manifests() {
+            Ok(metadata) => metadata,
+            // A guess from `OUT_DIR` can land on an unrelated, even broken, manifest.
+            Err(_) if workspace.is_guess() => return Err(Fallback::Unlocated.into()),
+            Err(err) => return Err(Fallback::Unreadable(err).into()),
+        };
+
+        // A root guessed from `OUT_DIR` must be the workspace that builds into it.
+        if !workspace.is_built_by(&metadata) {
+            return Err(Fallback::Unlocated.into());
+        }
+
         let mut requests = Self::from_metadata(&metadata)?;
 
         // A workspace that declares nothing gets everything, as before selection existed.
@@ -693,17 +706,24 @@ impl WorkspaceRequests {
         &self.requests
     }
 
-    /// Check that `CARGO_WORKSPACE_DIR` describes this build and not some other workspace,
-    /// and add what the dependencies of `workspace` declare. Returns warnings for metadata
-    /// keys this `ros-env` does not know.
+    /// Check that `workspace` is the one building this `ros-env`, and add what its
+    /// dependencies declare. Returns warnings for metadata keys this `ros-env` does not
+    /// know.
     fn load_dependency_requests(
         &mut self,
         workspace: &ConsumerWorkspace,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, SelectionError> {
         let graph = workspace.load_graph()?;
-        let ros_env_id = graph.ros_env_package_id(&self_manifest_path())?;
 
-        self.add_dependency_requests(&graph, &ros_env_id)
+        let ros_env_id = match graph.ros_env_package_id(&self_manifest_path()) {
+            Ok(id) => id,
+            // Several workspaces can share a target directory, and the one owning it does
+            // not use this `ros-env`.
+            Err(_) if workspace.is_guess() => return Err(Fallback::Unlocated.into()),
+            Err(err) => return Err(err.into()),
+        };
+
+        Ok(self.add_dependency_requests(&graph, &ros_env_id)?)
     }
 
     /// Add what the dependencies of the workspace members declare, from the resolved
@@ -799,7 +819,8 @@ impl From<String> for SelectionError {
 /// Why the interfaces the consuming workspace declares are not selected, so that every
 /// generated interface package is included instead.
 pub(crate) enum Fallback {
-    /// `CARGO_WORKSPACE_DIR` is not set.
+    /// Neither `CARGO_WORKSPACE_DIR` nor `OUT_DIR` locates the workspace, or the one
+    /// guessed from `OUT_DIR` is not building this `ros-env`.
     Unlocated,
     /// The workspace's manifests could not be read, for this reason.
     Unreadable(String),
@@ -814,7 +835,15 @@ impl Fallback {
             Self::Unreadable(err) => Some(format!(
                 "{err}\nIncluding every generated interface package instead."
             )),
-            Self::Unlocated | Self::NothingDeclared => None,
+            Self::Unlocated => Some(format!(
+                "could not locate the consuming Cargo workspace from OUT_DIR, so every \
+                 generated interface package on {AMENT_PREFIX_PATH_ENV_VAR} is included. To \
+                 have the interfaces your workspace declares selected when building with an \
+                 external target directory, set `{CARGO_WORKSPACE_DIR_ENV_VAR}` (e.g. \
+                 `{{ value = \"\", relative = true }}` in your package or workspace \
+                 `.cargo/config.toml`) or `{ROS_ENV_INTERFACES_ENV_VAR}`."
+            )),
+            Self::NothingDeclared => None,
         }
     }
 }

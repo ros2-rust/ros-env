@@ -84,8 +84,11 @@ fn main() {
 }
 
 /// Select the interfaces the consuming workspace and its dependencies declare, or
-/// everything when the workspace itself does not declare any or cannot be read. Returns
-/// the selection and the warnings left to show.
+/// everything when the workspace itself does not declare any or cannot be found or read.
+/// Returns the selection and the warnings left to show.
+///
+/// The workspace is the one in `CARGO_WORKSPACE_DIR`, or else the one whose target
+/// directory holds `OUT_DIR`.
 ///
 /// Selection is opt-in: only a workspace that declares interfaces itself, in
 /// `[workspace.metadata.ros-env]` or in a member's `[package.metadata.ros-env]`, gets it.

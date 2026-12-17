@@ -44,18 +44,26 @@ or for every member of a workspace:
 interfaces = ["std_msgs", "sensor_msgs"]
 ```
 
-`ros-env` reads these through `cargo metadata`, from the directory in the
-`CARGO_WORKSPACE_DIR` environment variable. Cargo can set it for you from the
-`.cargo/config.toml` next to your workspace's `Cargo.toml`:
+`ros-env` reads these through `cargo metadata`. It finds the workspace from the directory
+Cargo builds into, `target/` next to the workspace's `Cargo.toml`, so a plain `cargo build`
+needs no configuration. With a target directory elsewhere, a global `CARGO_TARGET_DIR` or
+`--target-dir` for instance, it cannot tell which workspace is being built and includes every
+package, with a warning. Name the workspace's directory in `CARGO_WORKSPACE_DIR` for those
+builds. Cargo can set it for you from the `.cargo/config.toml` next to your workspace's
+`Cargo.toml`:
 
 ```toml
 [env]
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
 ```
 
+Several workspaces sharing one target directory all get the selection of the workspace that
+owns it, unless each sets `CARGO_WORKSPACE_DIR`. They also share one build of `ros-env`, so
+with `CARGO_WORKSPACE_DIR` set it is rebuilt each time the build switches workspace.
+
 Only the declared packages and the packages they depend on are included, and a declared
 package that is not installed fails the build. Selection is opt-in: a workspace that declares
-nothing keeps including every package, whatever `CARGO_WORKSPACE_DIR` says.
+nothing keeps including every package.
 
 Libraries that use `ros-env` should declare the interfaces they use in the same way. Once a
 workspace declares anything, the declarations of its dependencies are added to its own, so it
