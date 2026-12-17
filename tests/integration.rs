@@ -895,6 +895,152 @@ fn virtual_workspace_resolver_1_explains_why_dev_interfaces_leak() {
     );
 }
 
+/// Write a virtual workspace whose members each declare the given interfaces.
+fn write_declaring_workspace(ws: &Path, members: &[(&str, &[&str])]) {
+    let names: Vec<&str> = members.iter().map(|(name, _)| *name).collect();
+
+    write_file(
+        &ws.join("Cargo.toml"),
+        &format!("[workspace]\nmembers = {names:?}\nresolver = \"2\"\n"),
+    );
+
+    for (name, interfaces) in members {
+        write_declaring_app(&ws.join(name), name, interfaces, "");
+    }
+}
+
+#[test]
+fn ros_env_packages_scopes_the_build_to_some_members() {
+    let tmp = TempDir::new("ros-env-packages");
+    let prefix = tmp.path().join("ros");
+    let ws = tmp.path().join("ws");
+    create_std_and_broken_msgs(&prefix);
+    write_declaring_workspace(&ws, &[("app", &["std_msgs"]), ("tool", &["driver_msgs"])]);
+    write_file(&ws.join("app/src/lib.rs"), USES_STD_MSGS);
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let check_app = |packages: Option<&str>, extra_args: &[&str]| {
+        let mut envs = vec![("AMENT_PREFIX_PATH", prefixes.as_os_str())];
+        if let Some(packages) = packages {
+            envs.push(("ROS_ENV_PACKAGES", packages.as_ref()));
+        }
+        let args = [&["check", "-p", "app"], extra_args].concat();
+        cargo_cmd(&ws, &args, &envs)
+    };
+
+    // Every member's declarations are required, so `tool`'s missing interface fails a
+    // build of `app` alone, with a hint.
+    assert_failure_contains(
+        &check_app(None, &[]),
+        "ROS_ENV_PACKAGES=<pkg> cargo build -p <pkg>",
+        "unscoped build of one member",
+    );
+
+    let out = check_app(Some("app"), &[]);
+    assert_success(&out, "ROS_ENV_PACKAGES=app");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("skipping optional interface `driver_msgs` (requested by tool)"),
+        "stderr:\n{stderr}"
+    );
+
+    assert_failure_contains(
+        &check_app(Some("ap"), &[]),
+        "`ROS_ENV_PACKAGES` names ap, which are not members",
+        "misspelled member",
+    );
+
+    // Without the workspace, the scope cannot be honored.
+    let outside = tmp.path().join("outside");
+    assert_failure_contains(
+        &check_app(Some("app"), &["--target-dir", outside.to_str().unwrap()]),
+        "`ROS_ENV_PACKAGES` is set, but `ros-env` could not locate",
+        "ROS_ENV_PACKAGES with an unlocated workspace",
+    );
+}
+
+#[test]
+fn cargo_workspace_dir_of_a_member_scopes_the_build_to_it() {
+    // Like colcon building `b` before `a_msgs`, which `a` declares, is installed.
+    let tmp = TempDir::new("member-workspace-dir");
+    let prefix = tmp.path().join("ros");
+    let ws = tmp.path().join("ws");
+    let target = tmp.path().join("build/b");
+    create_std_and_broken_msgs(&prefix);
+    write_declaring_workspace(&ws, &[("a", &["a_msgs"]), ("b", &["std_msgs"])]);
+    write_file(
+        &ws.join("a/src/lib.rs"),
+        "pub fn a() -> ros_env::a_msgs::msg::A { ros_env::a_msgs::msg::A }\n",
+    );
+    write_file(&ws.join("b/src/lib.rs"), USES_STD_MSGS);
+    write_file(
+        &ws.join("b/.cargo/config.toml"),
+        "[env]\nCARGO_WORKSPACE_DIR = { value = \"\", relative = true }\n",
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let manifest = ws.join("b/Cargo.toml");
+    let check_b = |packages: Option<&str>| {
+        let mut envs = vec![("AMENT_PREFIX_PATH", prefixes.as_os_str())];
+        if let Some(packages) = packages {
+            envs.push(("ROS_ENV_PACKAGES", packages.as_ref()));
+        }
+        let args = [
+            "check",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--target-dir",
+            target.to_str().unwrap(),
+        ];
+        cargo_cmd(&ws.join("b"), &args, &envs)
+    };
+
+    assert_success(&check_b(None), "member named by CARGO_WORKSPACE_DIR");
+    assert_failure_contains(
+        &check_b(Some("a,b")),
+        "`a_msgs`, requested by a",
+        "ROS_ENV_PACKAGES takes precedence",
+    );
+
+    // Once `a_msgs` is installed, the scope does not get in the way of building `a`: from
+    // `b/`, where the configuration scopes builds to `b`, or with a stale
+    // `ROS_ENV_PACKAGES`.
+    create_mock_interface_crate(
+        &prefix,
+        "a_msgs",
+        true,
+        &[],
+        "pub struct A;\n",
+        "pub struct A;\n",
+    );
+    let in_tree = |cwd: &Path, args: &[&str], packages: Option<&str>| {
+        let mut envs = vec![("AMENT_PREFIX_PATH", prefixes.as_os_str())];
+        if let Some(packages) = packages {
+            envs.push(("ROS_ENV_PACKAGES", packages.as_ref()));
+        }
+        cargo_cmd(cwd, &[&["check"], args].concat(), &envs)
+    };
+    let b = ws.join("b");
+    assert_success(&in_tree(&b, &["--workspace"], None), "--workspace from b/");
+    assert_success(&in_tree(&b, &["-p", "a"], None), "-p a from b/");
+    assert_success(
+        &in_tree(&ws, &["-p", "a"], Some("b")),
+        "-p a with ROS_ENV_PACKAGES=b",
+    );
+
+    // What the workspace declares is for every member.
+    let root = fs::read_to_string(ws.join("Cargo.toml")).unwrap();
+    write_file(
+        &ws.join("Cargo.toml"),
+        &format!("{root}\n[workspace.metadata.ros-env]\ninterfaces = [\"missing_msgs\"]\n"),
+    );
+    assert_failure_contains(
+        &check_b(None),
+        "`missing_msgs`, requested by the workspace",
+        "workspace declarations in a member build",
+    );
+}
+
 #[test]
 fn plain_cargo_build_finds_the_workspace_from_out_dir() {
     let tmp = TempDir::new("inferred");
@@ -1091,6 +1237,21 @@ fn root_package_workspace_includes_sibling_member_interfaces() {
         &out,
         "cargo check -p tool with CARGO_WORKSPACE_DIR at root-package workspace root",
     );
+
+    // 3. `ROS_ENV_PACKAGES` scopes the build to the root package, so an interface that
+    //    only `tool` declares need not be installed.
+    let without_sensor_msgs = tmp.path().join("ros_without_sensor_msgs");
+    create_std_and_broken_msgs(&without_sensor_msgs);
+    let prefixes = join_prefixes(&[&without_sensor_msgs]);
+    let out = cargo_cmd(
+        &ws,
+        &["check", "-p", "app"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("ROS_ENV_PACKAGES", std::ffi::OsStr::new("app")),
+        ],
+    );
+    assert_success(&out, "ROS_ENV_PACKAGES=app in a root-package workspace");
 }
 
 #[test]

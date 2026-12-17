@@ -17,8 +17,9 @@ use crate::{
     },
     codegen::{render_interfaces, write_if_changed},
     interfaces::{
-        EnvironmentRequests, InterfaceRegistry, InterfaceSelection, ROS_ENV_INTERFACES_ENV_VAR,
-        SelectionError, WorkspaceRequests,
+        EnvironmentRequests, Fallback, InterfaceRegistry, InterfaceSelection,
+        ROS_ENV_INTERFACES_ENV_VAR, ROS_ENV_PACKAGES_ENV_VAR, SelectionError, WorkspaceRequests,
+        WorkspaceScope,
     },
 };
 
@@ -38,6 +39,7 @@ fn main() {
 
     rerun_if_environment_changed(AMENT_PREFIX_PATH_ENV_VAR);
     rerun_if_environment_changed(ROS_ENV_INTERFACES_ENV_VAR);
+    rerun_if_environment_changed(ROS_ENV_PACKAGES_ENV_VAR);
     rerun_if_environment_changed(CARGO_WORKSPACE_DIR_ENV_VAR);
     rerun_if_environment_changed(CARGO_NET_OFFLINE_ENV_VAR);
 
@@ -97,10 +99,17 @@ fn main() {
 /// the network or the lockfile, so a workspace that did not opt in never sees an error
 /// from here.
 fn select_from_workspace(registry: &InterfaceRegistry) -> (InterfaceSelection, Vec<String>) {
+    let packages =
+        WorkspaceScope::packages_from_env().map(|scope| scope.unwrap_or_else(|err| fail(err)));
+
+    // With `ROS_ENV_PACKAGES` set, failing to locate the workspace is an error instead of a
+    // reason to include everything.
+    let scoped_by_packages = packages.is_some();
+
     // Cargo enables the feature for builds of tests when it is set in `[dev-dependencies]`.
     let include_dev_interfaces = env::var_os("CARGO_FEATURE_DEV_INTERFACES").is_some();
 
-    let fallback = match WorkspaceRequests::load(include_dev_interfaces) {
+    let fallback = match WorkspaceRequests::load(packages, include_dev_interfaces) {
         Ok((requests, warnings)) => {
             // Shown before resolving, which can fail the build.
             for message in warnings {
@@ -110,6 +119,13 @@ fn select_from_workspace(registry: &InterfaceRegistry) -> (InterfaceSelection, V
             return requests.select(registry).unwrap_or_else(|err| fail(err));
         }
         Err(SelectionError::Fatal(err)) => fail(err),
+        Err(SelectionError::Fallback(Fallback::Unlocated)) if scoped_by_packages => {
+            fail(format_args!(
+                "`{ROS_ENV_PACKAGES_ENV_VAR}` is set, but `ros-env` could not locate the \
+                 consuming Cargo workspace from OUT_DIR. Set `{CARGO_WORKSPACE_DIR_ENV_VAR}` \
+                 as well."
+            ))
+        }
         Err(SelectionError::Fallback(fallback)) => fallback,
     };
 

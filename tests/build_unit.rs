@@ -17,7 +17,7 @@ use crate::cargo::{CargoMetadata, ConsumerWorkspace};
 use crate::codegen::{render_interfaces, write_if_changed};
 use crate::interfaces::{
     EnvironmentRequests, InterfaceRegistry, InterfaceRequests, InterfaceSelection,
-    SelectedInterface, WorkspaceRequests,
+    SelectedInterface, WorkspaceRequests, WorkspaceScope,
 };
 use common::{TempDir, write_file, write_generated_manifest};
 use serde_json::json;
@@ -467,7 +467,8 @@ fn extract_collects_workspace_and_member_declarations() {
         "metadata": { "ros-env": { "interfaces": ["sensor_msgs"] } },
     }));
 
-    let workspace = WorkspaceRequests::from_metadata(&metadata, false).unwrap();
+    let workspace =
+        WorkspaceRequests::from_metadata(&metadata, false, &WorkspaceScope::AllMembers).unwrap();
     assert_eq!(
         format!("{:?}", workspace.requests()),
         "InterfaceRequests { required: {\"geometry_msgs\": {\"a\"}, \
@@ -490,7 +491,7 @@ fn extract_collects_workspace_and_member_declarations() {
         "workspace_root": "/ws", "target_directory": "/ws/target",
     }));
     assert!(
-        !WorkspaceRequests::from_metadata(&undeclared, false)
+        !WorkspaceRequests::from_metadata(&undeclared, false, &WorkspaceScope::AllMembers)
             .unwrap()
             .declares()
     );
@@ -524,13 +525,15 @@ fn extract_adds_dev_interfaces_of_the_workspace_and_members_only_for_tests() {
     };
     let wired = metadata(member(dev_dependency(&["dev-interfaces"], Some("dev"))));
 
-    let workspace = WorkspaceRequests::from_metadata(&wired, false).unwrap();
+    let workspace =
+        WorkspaceRequests::from_metadata(&wired, false, &WorkspaceScope::AllMembers).unwrap();
     assert!(workspace.declares());
     assert_eq!(
         format!("{:?}", workspace.requests()),
         "InterfaceRequests { required: {\"std_msgs\": {\"a\"}}, optional: {} }"
     );
-    let workspace = WorkspaceRequests::from_metadata(&wired, true).unwrap();
+    let workspace =
+        WorkspaceRequests::from_metadata(&wired, true, &WorkspaceScope::AllMembers).unwrap();
     assert_eq!(
         format!("{:?}", workspace.requests()),
         "InterfaceRequests { required: {\"example_interfaces\": {\"the workspace\"}, \
@@ -544,9 +547,13 @@ fn extract_adds_dev_interfaces_of_the_workspace_and_members_only_for_tests() {
         dev_dependency(&[], Some("dev")),
         dev_dependency(&["dev-interfaces"], None),
     ] {
-        let err = WorkspaceRequests::from_metadata(&metadata(member(dependencies)), false)
-            .err()
-            .expect("dev-interfaces without the feature");
+        let err = WorkspaceRequests::from_metadata(
+            &metadata(member(dependencies)),
+            false,
+            &WorkspaceScope::AllMembers,
+        )
+        .err()
+        .expect("dev-interfaces without the feature");
         assert!(
             err.contains("`a` declares `dev-interfaces`") && err.contains("[dev-dependencies]"),
             "got: {err}"
@@ -558,7 +565,7 @@ fn extract_adds_dev_interfaces_of_the_workspace_and_members_only_for_tests() {
         "metadata": { "ros-env": { "dev-interfaces": ["test-msgs"] } },
         "dependencies": dev_dependency(&["dev-interfaces"], Some("dev")),
     }));
-    let err = WorkspaceRequests::from_metadata(&invalid, false)
+    let err = WorkspaceRequests::from_metadata(&invalid, false, &WorkspaceScope::AllMembers)
         .err()
         .expect("invalid name");
     assert!(
@@ -580,22 +587,33 @@ fn extract_rejects_unknown_metadata_keys_and_invalid_names() {
         }))
     };
 
-    let err =
-        WorkspaceRequests::from_metadata(&declaring(json!({ "interface": ["std_msgs"] })), false)
-            .err()
-            .expect("typo should be rejected");
+    let err = WorkspaceRequests::from_metadata(
+        &declaring(json!({ "interface": ["std_msgs"] })),
+        false,
+        &WorkspaceScope::AllMembers,
+    )
+    .err()
+    .expect("typo should be rejected");
     assert!(err.contains("unknown field `interface`"), "got: {err}");
     assert!(err.contains("in `a`"), "got: {err}");
 
-    let err =
-        WorkspaceRequests::from_metadata(&declaring(json!({ "interfaces": ["std-msgs"] })), false)
-            .err()
-            .expect("invalid name should be rejected");
+    let err = WorkspaceRequests::from_metadata(
+        &declaring(json!({ "interfaces": ["std-msgs"] })),
+        false,
+        &WorkspaceScope::AllMembers,
+    )
+    .err()
+    .expect("invalid name should be rejected");
     assert!(err.contains("Did you mean `std_msgs`?"), "got: {err}");
 
     // The marker generated interface crates carry is allowed.
     assert!(
-        WorkspaceRequests::from_metadata(&declaring(json!({ "include": true })), false).is_ok()
+        WorkspaceRequests::from_metadata(
+            &declaring(json!({ "include": true })),
+            false,
+            &WorkspaceScope::AllMembers
+        )
+        .is_ok()
     );
 }
 
@@ -666,7 +684,8 @@ fn dependency_declarations_follow_the_graph_to_this_ros_env() {
         ] },
     }));
 
-    let mut workspace = WorkspaceRequests::from_metadata(&manifests, false).unwrap();
+    let mut workspace =
+        WorkspaceRequests::from_metadata(&manifests, false, &WorkspaceScope::AllMembers).unwrap();
     let warnings = workspace
         .add_dependency_requests(&graph, &graph, "ros-env")
         .unwrap();
@@ -734,7 +753,8 @@ fn dependency_declarations_only_built_with_features_are_optional() {
         ] },
     }));
 
-    let mut workspace = WorkspaceRequests::from_metadata(&manifests, false).unwrap();
+    let mut workspace =
+        WorkspaceRequests::from_metadata(&manifests, false, &WorkspaceScope::AllMembers).unwrap();
     workspace
         .add_dependency_requests(&default_graph, &all_features_graph, "ros-env")
         .unwrap();
@@ -752,7 +772,8 @@ fn dependency_declarations_only_built_with_features_are_optional() {
         "workspace_root": "/ws", "target_directory": "/ws/target",
         "resolve": { "nodes": [{ "id": "app", "deps": [edge("viz")] }, { "id": "viz", "deps": [] }] },
     }));
-    let mut workspace = WorkspaceRequests::from_metadata(&manifests, false).unwrap();
+    let mut workspace =
+        WorkspaceRequests::from_metadata(&manifests, false, &WorkspaceScope::AllMembers).unwrap();
     workspace
         .add_dependency_requests(&default_graph, &all_features_graph, "ros-env")
         .unwrap();
@@ -798,8 +819,12 @@ fn dev_dependency_declarations_count_only_when_building_tests() {
     }));
 
     let requests = |include_dev_interfaces: bool| {
-        let mut workspace =
-            WorkspaceRequests::from_metadata(&graph, include_dev_interfaces).unwrap();
+        let mut workspace = WorkspaceRequests::from_metadata(
+            &graph,
+            include_dev_interfaces,
+            &WorkspaceScope::AllMembers,
+        )
+        .unwrap();
         let warnings = workspace
             .add_dependency_requests(&graph, &graph, "ros-env")
             .unwrap();
@@ -814,6 +839,122 @@ fn dev_dependency_declarations_count_only_when_building_tests() {
         requests(true),
         "InterfaceRequests { required: {\"std_msgs\": {\"app\", \"lib\"}, \
          \"test_msgs\": {\"helper\"}}, optional: {} }"
+    );
+}
+
+#[test]
+fn workspace_scope_parses_ros_env_packages() {
+    assert!(WorkspaceScope::parse_packages(" \n").is_none());
+    let Some(Ok(WorkspaceScope::Packages(names))) = WorkspaceScope::parse_packages("a, b\tb")
+    else {
+        panic!("expected packages");
+    };
+    assert_eq!(names.into_iter().collect::<Vec<_>>(), ["a", "b"]);
+    let err = WorkspaceScope::parse_packages(",").unwrap().err().unwrap();
+    assert!(err.contains("names no workspace packages"), "got: {err}");
+}
+
+#[test]
+fn members_out_of_scope_make_optional_requests() {
+    let metadata = parse_metadata(json!({
+        "packages": [
+            { "id": "a", "name": "a", "manifest_path": "/ws/a/Cargo.toml",
+              "metadata": declares(&["std_msgs"]) },
+            { "id": "b", "name": "b", "manifest_path": "/ws/b/Cargo.toml",
+              "metadata": declares(&["nav_msgs"]) },
+        ],
+        "workspace_members": ["a", "b"],
+        "workspace_root": "/ws", "target_directory": "/ws/target",
+        "metadata": declares(&["sensor_msgs"]),
+    }));
+    let requests = |scope: WorkspaceScope| {
+        let workspace = WorkspaceRequests::from_metadata(&metadata, false, &scope).unwrap();
+        (
+            format!("{:?}", workspace.requests()),
+            workspace.resolve_error_notes(),
+        )
+    };
+    let packages = |names: &[&str]| {
+        WorkspaceScope::Packages(names.iter().map(|name| name.to_string()).collect())
+    };
+
+    // The workspace's own declarations stay required.
+    let (scoped_to_a, notes) = requests(packages(&["a"]));
+    assert_eq!(
+        scoped_to_a,
+        "InterfaceRequests { required: {\"sensor_msgs\": {\"the workspace\"}, \
+         \"std_msgs\": {\"a\"}}, optional: {\"nav_msgs\": {\"b\"}} }"
+    );
+    assert!(notes.is_empty(), "{notes}");
+    assert_eq!(
+        requests(WorkspaceScope::MemberDir("/ws/b".into())).0,
+        "InterfaceRequests { required: {\"nav_msgs\": {\"b\"}, \
+         \"sensor_msgs\": {\"the workspace\"}}, optional: {\"std_msgs\": {\"a\"}} }"
+    );
+
+    let everything = "InterfaceRequests { required: {\"nav_msgs\": {\"b\"}, \
+                      \"sensor_msgs\": {\"the workspace\"}, \"std_msgs\": {\"a\"}}, \
+                      optional: {} }";
+    let (all_members, notes) = requests(WorkspaceScope::AllMembers);
+    assert_eq!(all_members, everything);
+    assert!(notes.contains("ROS_ENV_PACKAGES=<pkg>"), "{notes}");
+    assert_eq!(requests(packages(&["a", "b"])).0, everything);
+    assert_eq!(
+        requests(WorkspaceScope::MemberDir("/ws".into())).0,
+        everything
+    );
+
+    let err = WorkspaceRequests::from_metadata(&metadata, false, &packages(&["a", "c"]))
+        .err()
+        .expect("c is not a member");
+    assert!(
+        err.contains("names c, which are not members") && err.contains("members are a, b"),
+        "got: {err}"
+    );
+
+    // Until the workspace declares something, `ROS_ENV_PACKAGES` has no effect at all.
+    let undeclared = parse_metadata(json!({
+        "packages": [{ "id": "a", "name": "a", "manifest_path": "/ws/a/Cargo.toml" }],
+        "workspace_members": ["a"],
+        "workspace_root": "/ws", "target_directory": "/ws/target",
+    }));
+    let workspace =
+        WorkspaceRequests::from_metadata(&undeclared, false, &packages(&["c"])).unwrap();
+    assert!(!workspace.declares());
+}
+
+#[test]
+fn members_out_of_scope_are_required_as_dependencies_of_members_in_scope() {
+    let edge = |pkg: &str| json!({ "pkg": pkg, "dep_kinds": [{ "kind": null }] });
+    let graph = parse_metadata(json!({
+        "packages": [
+            { "id": "app", "name": "app", "manifest_path": "/ws/app/Cargo.toml",
+              "metadata": declares(&["std_msgs"]) },
+            { "id": "lib", "name": "lib", "manifest_path": "/ws/lib/Cargo.toml",
+              "metadata": declares(&["geometry_msgs"]) },
+            { "id": "tool", "name": "tool", "manifest_path": "/ws/tool/Cargo.toml",
+              "metadata": declares(&["nav_msgs"]) },
+            { "id": "ros-env", "name": "ros-env", "manifest_path": "/reg/ros-env/Cargo.toml" },
+        ],
+        "workspace_members": ["app", "lib", "tool"],
+        "workspace_root": "/ws", "target_directory": "/ws/target",
+        "resolve": { "nodes": [
+            { "id": "app", "deps": [edge("ros-env"), edge("lib")] },
+            { "id": "lib", "deps": [edge("ros-env")] },
+            { "id": "tool", "deps": [edge("ros-env")] },
+            { "id": "ros-env", "deps": [] },
+        ] },
+    }));
+
+    let scope = WorkspaceScope::Packages(["app".to_owned()].into());
+    let mut workspace = WorkspaceRequests::from_metadata(&graph, false, &scope).unwrap();
+    workspace
+        .add_dependency_requests(&graph, &graph, "ros-env")
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", workspace.requests()),
+        "InterfaceRequests { required: {\"geometry_msgs\": {\"lib\"}, \
+         \"std_msgs\": {\"app\"}}, optional: {\"nav_msgs\": {\"tool\"}} }"
     );
 }
 

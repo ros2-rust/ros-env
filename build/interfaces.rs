@@ -7,9 +7,9 @@
 //! - [`EnvironmentRequests`] is what `ROS_ENV_INTERFACES` asks for: every package, or
 //!   [`InterfaceRequests`] naming the packages and who requested each.
 //! - [`WorkspaceRequests`] is what the consuming Cargo workspace and its dependencies
-//!   declare in [`RosEnvMetadata`] tables, also as [`InterfaceRequests`]. When they
-//!   cannot be read, a [`SelectionError`] says whether to fail or to fall back to every
-//!   package.
+//!   declare in [`RosEnvMetadata`] tables, also as [`InterfaceRequests`], required only
+//!   for the members a [`WorkspaceScope`] puts in the build. When they cannot be read, a
+//!   [`SelectionError`] says whether to fail or to fall back to every package.
 //! - [`InterfaceRegistry`] indexes the crates on `AMENT_PREFIX_PATH` by package name, each
 //!   an [`InstalledCrate`] from the first prefix that provides it, which knows where its
 //!   files are.
@@ -20,7 +20,7 @@
 
 use super::cargo::{
     CARGO_WORKSPACE_DIR_ENV_VAR, CargoMetadata, CargoPackage, ConsumerWorkspace, Features,
-    rerun_if_path_changed, self_manifest_path,
+    canonical_or_self, rerun_if_path_changed, self_manifest_path,
 };
 use ament_rs::{AMENT_PREFIX_PATH_ENV_VAR, search_paths::get_search_paths};
 use cargo_toml::{Manifest, Resolver};
@@ -44,6 +44,8 @@ pub(crate) const DEV_METADATA_KEY: &str = "dev-interfaces";
 /// Names the interface packages to include. It takes precedence over what the consuming
 /// workspace declares.
 pub(crate) const ROS_ENV_INTERFACES_ENV_VAR: &str = "ROS_ENV_INTERFACES";
+/// Names the workspace members a build is for, which Cargo does not tell build scripts.
+pub(crate) const ROS_ENV_PACKAGES_ENV_VAR: &str = "ROS_ENV_PACKAGES";
 
 /// Installed crates under `<prefix>/share/<package>/rust/Cargo.toml` after resolving
 /// overlay precedence. Each manifest is parsed at most once, when it is first needed.
@@ -597,11 +599,7 @@ impl EnvironmentRequests {
         let declaration = format!("`{ROS_ENV_INTERFACES_ENV_VAR}`");
         let mut requests = InterfaceRequests::default();
 
-        for name in value.split(|character: char| character == ',' || character.is_whitespace()) {
-            if name.is_empty() {
-                continue;
-            }
-
+        for name in list_items(value) {
             if name == "*" {
                 return Err(format!(
                     "{declaration} combines `*` with package names. `*` already selects \
@@ -666,17 +664,23 @@ pub(crate) struct WorkspaceRequests {
     include_dev_interfaces: bool,
     /// Whether `dev-interfaces` were added to the requests.
     has_dev_requests: bool,
+    /// The ids of the members the build is for. What the others declare is optional.
+    scoped: HashSet<String>,
+    /// Whether the build is for every member of a workspace that has several.
+    several_members_in_scope: bool,
     /// Whether what the dependencies declare was added, which makes the lockfile worth
     /// watching too.
     dependencies_added: bool,
 }
 
 impl WorkspaceRequests {
-    /// Read what the consuming workspace and its dependencies declare, or return why it is
-    /// not selected. Once the workspace has opted in by declaring interfaces itself,
-    /// problems are errors. Returns warnings for metadata keys this `ros-env` does not
-    /// know. The members' `dev-interfaces` count when `include_dev_interfaces` is set.
+    /// Read what the consuming workspace and its dependencies declare, requiring what the
+    /// members in `packages` declare, or return why it is not selected. Once the workspace
+    /// has opted in by declaring interfaces itself, problems are errors. Returns warnings
+    /// for metadata keys this `ros-env` does not know. The members' `dev-interfaces` count
+    /// when `include_dev_interfaces` is set.
     pub(crate) fn load(
+        packages: Option<WorkspaceScope>,
         include_dev_interfaces: bool,
     ) -> Result<(Self, Vec<String>), SelectionError> {
         let workspace = ConsumerWorkspace::locate()?.ok_or(Fallback::Unlocated)?;
@@ -693,7 +697,10 @@ impl WorkspaceRequests {
             return Err(Fallback::Unlocated.into());
         }
 
-        let mut requests = Self::from_metadata(&metadata, include_dev_interfaces)?;
+        // Which members the build is for, whose declarations are then required.
+        let scope = WorkspaceScope::for_build(packages, &workspace, &metadata);
+
+        let mut requests = Self::from_metadata(&metadata, include_dev_interfaces, &scope)?;
 
         // A workspace that declares nothing gets everything, as before selection existed.
         if !requests.declares() {
@@ -718,7 +725,14 @@ impl WorkspaceRequests {
     pub(crate) fn from_metadata(
         metadata: &CargoMetadata,
         include_dev_interfaces: bool,
+        scope: &WorkspaceScope,
     ) -> Result<Self, String> {
+        // A workspace that declares nothing ignores `ROS_ENV_PACKAGES`, even a wrong one.
+        let (scoped, scope_error) = match scope.members(metadata) {
+            Ok(scoped) => (scoped, None),
+            Err(err) => (WorkspaceScope::AllMembers.members(metadata)?, Some(err)),
+        };
+
         let mut workspace = Self {
             workspace_root: metadata.workspace_root.clone(),
             local_manifests: Vec::new(),
@@ -726,22 +740,29 @@ impl WorkspaceRequests {
             declares: false,
             include_dev_interfaces,
             has_dev_requests: false,
+            several_members_in_scope: !matches!(scope, WorkspaceScope::Packages(_))
+                && scoped.len() > 1,
+            scoped,
             dependencies_added: false,
         };
 
+        // The workspace's own declarations are for every member.
         let declared = RosEnvMetadata::parse(
             metadata.metadata.as_ref(),
             &format!("`[workspace.metadata.{METADATA_TABLE}]`"),
         )?;
 
-        workspace.add_declared(declared, "the workspace");
+        workspace.add_declared(declared, "the workspace", true);
 
-        // Then what each member declares in its own manifest.
+        // Then what each member declares, required only when the build is for that member.
         for pkg in metadata.members() {
             workspace.add_member(pkg)?;
         }
 
-        Ok(workspace)
+        match scope_error {
+            Some(err) if workspace.declares => Err(err),
+            _ => Ok(workspace),
+        }
     }
 
     /// Return whether the workspace declares interfaces and so opted in to selection.
@@ -750,6 +771,26 @@ impl WorkspaceRequests {
     /// leave them out.
     pub(crate) fn declares(&self) -> bool {
         self.declares
+    }
+
+    /// Notes to add to an error resolving the requests, each on its own line.
+    pub(crate) fn resolve_error_notes(&self) -> String {
+        let mut notes = String::new();
+
+        if let Some(note) = self.dev_interfaces_note() {
+            notes.push_str(&format!("\n{note}"));
+        }
+
+        if self.several_members_in_scope {
+            notes.push_str(&format!(
+                "\nnote: Cargo does not tell `ros-env` which packages it builds, so what every \
+                 workspace member declares is required. To build some members only, name \
+                 them in `{ROS_ENV_PACKAGES_ENV_VAR}`, as in \
+                 `{ROS_ENV_PACKAGES_ENV_VAR}=<pkg> cargo build -p <pkg>`."
+            ));
+        }
+
+        notes
     }
 
     /// Explain why a build that is not for tests may include `dev-interfaces`.
@@ -781,10 +822,7 @@ impl WorkspaceRequests {
     ) -> Result<(InterfaceSelection, Vec<String>), String> {
         registry
             .resolve(self.requests())
-            .map_err(|err| match self.dev_interfaces_note() {
-                Some(note) => format!("{err}\n{note}"),
-                None => err,
-            })
+            .map_err(|err| format!("{err}{}", self.resolve_error_notes()))
     }
 
     /// Return the workspace root as Cargo reported it.
@@ -844,11 +882,14 @@ impl WorkspaceRequests {
     ) -> Result<Vec<String>, String> {
         // Only crates that depend on THIS `ros-env` declare interfaces for it. This leaves
         // out crates using a semver-incompatible `ros-env`, which builds its own set. What
-        // counts with default features is required, and what only counts with every feature
-        // enabled is optional.
+        // counts with default features for the members in scope is required. What only
+        // counts with every feature enabled, or for other members, is optional.
         let dev = self.include_dev_interfaces;
-        let required = default_graph.dependents_built_by_members(ros_env_id, dev)?;
-        let declaring = all_features_graph.dependents_built_by_members(ros_env_id, dev)?;
+
+        let required =
+            default_graph.dependents_built_by_members(ros_env_id, Some(&self.scoped), dev)?;
+
+        let declaring = all_features_graph.dependents_built_by_members(ros_env_id, None, dev)?;
 
         let members: HashSet<&str> = all_features_graph
             .workspace_members
@@ -861,8 +902,19 @@ impl WorkspaceRequests {
         for pkg in &all_features_graph.packages {
             let id = pkg.id.as_str();
 
-            // Members were read already, from their own manifests.
-            if members.contains(id) || !declaring.contains(id) {
+            // Members were read already, from their own manifests, but one the build is
+            // not for may still be a dependency of one it is for.
+            if members.contains(id) {
+                if required.contains(id) && !self.scoped.contains(id) {
+                    for interface in RosEnvMetadata::of_package(pkg)?.interfaces {
+                        self.requests.add_required(interface, &pkg.name);
+                    }
+                }
+
+                continue;
+            }
+
+            if !declaring.contains(id) {
                 continue;
             }
 
@@ -913,8 +965,8 @@ impl WorkspaceRequests {
         }
     }
 
-    /// Add what the workspace member `pkg` declares in its own manifest, which is watched.
-    /// Fails when it declares `dev-interfaces` without enabling the `dev-interfaces`
+    /// Add what the workspace member `pkg` declares in its own manifest, which is watched,
+    /// required only when the build is for `pkg`. Fails when it declares `dev-interfaces` without enabling the `dev-interfaces`
     /// feature of `ros-env` for its tests.
     fn add_member(&mut self, pkg: &CargoPackage) -> Result<(), String> {
         self.local_manifests.push(pkg.manifest_path.clone());
@@ -935,25 +987,28 @@ impl WorkspaceRequests {
             ));
         }
 
-        self.add_declared(declared, &pkg.name);
+        let required = self.scoped.contains(&pkg.id);
+        self.add_declared(declared, &pkg.name, required);
 
         Ok(())
     }
 
     /// Add the interfaces of one declaration by `requester`, and its `dev-interfaces` too
-    /// when building tests.
-    fn add_declared(&mut self, declared: RosEnvMetadata, requester: &str) {
+    /// when building tests. They are required with `required`, else optional.
+    fn add_declared(&mut self, declared: RosEnvMetadata, requester: &str, required: bool) {
         self.declares |= !declared.interfaces.is_empty() || !declared.dev_interfaces.is_empty();
-
-        for interface in declared.interfaces {
-            self.requests.add_required(interface, requester);
-        }
+        let mut interfaces = declared.interfaces;
 
         if self.include_dev_interfaces {
             self.has_dev_requests |= !declared.dev_interfaces.is_empty();
+            interfaces.extend(declared.dev_interfaces);
+        }
 
-            for interface in declared.dev_interfaces {
+        for interface in interfaces {
+            if required {
                 self.requests.add_required(interface, requester);
+            } else {
+                self.requests.add_optional(interface, requester);
             }
         }
     }
@@ -1009,6 +1064,135 @@ impl Fallback {
             )),
             Self::NothingDeclared => None,
         }
+    }
+}
+
+/// The workspace members a build is for. What the others declare is optional: included
+/// when installed and skipped with a warning when not.
+pub(crate) enum WorkspaceScope {
+    /// Every member, since Cargo does not tell build scripts which packages it builds.
+    AllMembers,
+    /// The member in this directory, which `CARGO_WORKSPACE_DIR` names.
+    MemberDir(PathBuf),
+    /// The members named in `ROS_ENV_PACKAGES`.
+    Packages(BTreeSet<String>),
+}
+
+impl WorkspaceScope {
+    /// Read `ROS_ENV_PACKAGES`, a comma or whitespace separated list of workspace members.
+    ///
+    /// Returns `None` when the variable is unset or blank.
+    pub(crate) fn packages_from_env() -> Option<Result<Self, String>> {
+        match env::var(ROS_ENV_PACKAGES_ENV_VAR) {
+            Ok(value) => Self::parse_packages(&value),
+            Err(VarError::NotPresent) => None,
+            Err(VarError::NotUnicode(_)) => Some(Err(format!(
+                "`{ROS_ENV_PACKAGES_ENV_VAR}` is not valid UTF-8"
+            ))),
+        }
+    }
+
+    /// Pure parser for `ROS_ENV_PACKAGES`, testable without mutating process env.
+    pub(crate) fn parse_packages(value: &str) -> Option<Result<Self, String>> {
+        if value.trim().is_empty() {
+            return None;
+        }
+
+        let packages: BTreeSet<String> = list_items(value).map(str::to_owned).collect();
+
+        if packages.is_empty() {
+            return Some(Err(format!(
+                "`{ROS_ENV_PACKAGES_ENV_VAR}` names no workspace packages"
+            )));
+        }
+
+        Some(Ok(Self::Packages(packages)))
+    }
+
+    /// Return the members a build is for: those `packages` names, from `ROS_ENV_PACKAGES`,
+    /// or else the member whose directory `CARGO_WORKSPACE_DIR` names, or else every member
+    /// of the workspace that `metadata` describes.
+    pub(crate) fn for_build(
+        packages: Option<Self>,
+        workspace: &ConsumerWorkspace,
+        metadata: &CargoMetadata,
+    ) -> Self {
+        match packages {
+            Some(scope) => scope,
+            // `CARGO_WORKSPACE_DIR` naming a member, from the member's `.cargo/config.toml`
+            // for instance, means the build is for that member.
+            None if !workspace.is_guess()
+                && canonical_or_self(workspace.root())
+                    != canonical_or_self(&metadata.workspace_root) =>
+            {
+                Self::MemberDir(workspace.root().to_path_buf())
+            }
+            None => Self::AllMembers,
+        }
+    }
+
+    /// Return the package ids of the members in scope. Fails when `ROS_ENV_PACKAGES` names
+    /// a package that is not a member.
+    fn members(&self, metadata: &CargoMetadata) -> Result<HashSet<String>, String> {
+        let members: Vec<&CargoPackage> = metadata.members().collect();
+
+        let in_scope = match self {
+            Self::AllMembers => members,
+            Self::MemberDir(dir) => Self::members_in_dir(members, dir),
+            Self::Packages(names) => Self::named_members(members, names, metadata)?,
+        };
+
+        Ok(in_scope.into_iter().map(|pkg| pkg.id.clone()).collect())
+    }
+
+    /// Return the `members` whose manifest is in `dir`. A directory without a member of
+    /// its own scopes nothing out, so then every member is returned.
+    fn members_in_dir<'a>(members: Vec<&'a CargoPackage>, dir: &Path) -> Vec<&'a CargoPackage> {
+        let dir = canonical_or_self(dir);
+
+        let in_dir: Vec<&CargoPackage> = members
+            .iter()
+            .copied()
+            .filter(|pkg| {
+                pkg.manifest_path
+                    .parent()
+                    .is_some_and(|parent| canonical_or_self(parent) == dir)
+            })
+            .collect();
+
+        if in_dir.is_empty() { members } else { in_dir }
+    }
+
+    /// Return the `members` that `names` names. Every name must be a member of the workspace
+    /// `metadata` describes, so a typo fails instead of leaving the scope empty.
+    fn named_members<'a>(
+        members: Vec<&'a CargoPackage>,
+        names: &BTreeSet<String>,
+        metadata: &CargoMetadata,
+    ) -> Result<Vec<&'a CargoPackage>, String> {
+        let unknown: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !members.iter().any(|pkg| pkg.name == *name))
+            .collect();
+
+        if !unknown.is_empty() {
+            let mut valid: Vec<&str> = members.iter().map(|pkg| pkg.name.as_str()).collect();
+            valid.sort_unstable();
+
+            return Err(format!(
+                "`{ROS_ENV_PACKAGES_ENV_VAR}` names {}, which are not members of the \
+                 workspace `{}`. Its members are {}.",
+                unknown.join(", "),
+                metadata.workspace_root.display(),
+                valid.join(", ")
+            ));
+        }
+
+        Ok(members
+            .into_iter()
+            .filter(|pkg| names.contains(&pkg.name))
+            .collect())
     }
 }
 
@@ -1270,6 +1454,13 @@ struct MissingDependency {
     dependency: String,
     /// The interface package that depends on it.
     required_by: String,
+}
+
+/// The items of a comma or whitespace separated list.
+fn list_items(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|item| !item.is_empty())
 }
 
 /// The names of whoever requested a package, separated by commas.

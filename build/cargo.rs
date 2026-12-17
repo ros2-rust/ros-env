@@ -10,8 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Names the directory of the consuming Cargo workspace, which Cargo does not tell
-/// build scripts.
+/// Names the directory of the consuming Cargo workspace or of one of its members, which
+/// Cargo does not tell build scripts.
 pub(crate) const CARGO_WORKSPACE_DIR_ENV_VAR: &str = "CARGO_WORKSPACE_DIR";
 /// Cargo's `net.offline` setting as an environment variable. When it is `true` or `1`,
 /// `cargo metadata` is not retried online. Build scripts do not see `--offline` on Cargo's
@@ -48,7 +48,8 @@ pub(crate) fn self_manifest_path() -> PathBuf {
 /// The consuming Cargo workspace, which `CARGO_WORKSPACE_DIR` names or `OUT_DIR` suggests.
 #[derive(Debug)]
 pub(crate) struct ConsumerWorkspace {
-    /// The directory of the workspace's `Cargo.toml`.
+    /// The directory of the workspace's `Cargo.toml` or, when `CARGO_WORKSPACE_DIR` names
+    /// it, of a member's.
     root: PathBuf,
     /// The `OUT_DIR` the root was inferred from, `None` when `CARGO_WORKSPACE_DIR` names
     /// it. Such a guess still has to be checked with [`Self::is_built_by`].
@@ -170,6 +171,12 @@ impl ConsumerWorkspace {
         None
     }
 
+    /// Return the directory `CARGO_WORKSPACE_DIR` names or `OUT_DIR` suggests, the
+    /// workspace root or, when named, possibly a member's directory.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Return whether the root was guessed from `OUT_DIR` rather than named by
     /// `CARGO_WORKSPACE_DIR`.
     pub(crate) fn is_guess(&self) -> bool {
@@ -288,13 +295,14 @@ impl CargoMetadata {
         canonical_or_self(out_dir).starts_with(canonical_or_self(build_dir))
     }
 
-    /// Return the ids of the packages that the workspace members build and that depend,
-    /// directly or not, on the package `package_id`. With `with_tests`, the members' tests
-    /// are built too, and so their dev-dependencies. Members are left out unless another
-    /// member builds them.
+    /// Return the ids of the packages that the workspace members in `in_scope`, or every
+    /// member without it, build and that depend, directly or not, on the package
+    /// `package_id`. With `with_tests`, the tests of those members are built too, and so
+    /// their dev-dependencies. The members are left out unless another one builds them.
     pub(crate) fn dependents_built_by_members(
         &self,
         package_id: &str,
+        in_scope: Option<&HashSet<String>>,
         with_tests: bool,
     ) -> Result<HashSet<&str>, String> {
         let resolve = self
@@ -313,7 +321,13 @@ impl CargoMetadata {
             return Ok(HashSet::new());
         };
 
-        let members: Vec<&str> = self.workspace_members.iter().map(String::as_str).collect();
+        let members: Vec<&str> = self
+            .workspace_members
+            .iter()
+            .filter(|id| in_scope.is_none_or(|in_scope| in_scope.contains(*id)))
+            .map(String::as_str)
+            .collect();
+
         let tests_built_for: &[&str] = if with_tests { &members } else { &[] };
         let (forward_edges, reverse_edges) = resolve.built_edges(tests_built_for);
 
