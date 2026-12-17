@@ -23,6 +23,25 @@ A crate that cannot be included is left out with a cargo warning that says why, 
 instance because its `Cargo.toml` cannot be parsed or because a package it needs is not
 installed.
 
+## Selecting interfaces with `ROS_ENV_INTERFACES`
+Including every package on `AMENT_PREFIX_PATH` makes build times grow with the size of the
+ROS installation. To include only what a build uses, name the interface packages in the
+`ROS_ENV_INTERFACES` environment variable, as a comma or whitespace separated list:
+
+```
+ROS_ENV_INTERFACES=std_msgs,sensor_msgs
+```
+
+The packages these depend on are included too. A package that cannot be found, or that is
+not a generated interface package, fails the build. `ROS_ENV_INTERFACES=*` includes
+everything, like leaving it unset, except that the build stops if nothing at all can be
+included.
+
+This also suits build systems other than Cargo, which know their own dependency graph. With
+Bazel's `rules_rust`, pass it alongside `AMENT_PREFIX_PATH`, for instance through the
+`build_script_env` of a `crate.annotation` for `ros-env`. `rosidl_runtime_rs` needs
+`ROS_DISTRO` in its own build script environment as well.
+
 ## Limitations
 - The [include!()](https://doc.rust-lang.org/std/macro.include.html) macro is literal text inclusion. As such, depending 
   on the number of generated crates found in `AMENT_PREFIX_PATH`, the build times for this crate can be long.
@@ -34,7 +53,8 @@ installed.
 If a package you expect is missing from `ros_env`, `ros-env` left it out, for instance
 because its manifest does not parse or a package it depends on is not installed. The build
 warns about each package it leaves out, but Cargo only shows build script warnings for path
-dependencies. Run `cargo build -vv` to see them.
+dependencies. Run `cargo build -vv` to see them. Naming the packages you need in
+`ROS_ENV_INTERFACES` turns this into an error that says what is wrong.
 
 ## Development & Testing
 Run the build script unit and integration tests without a ROS 2 installation using the shim
