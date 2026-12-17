@@ -1,0 +1,113 @@
+//! Helpers shared by the test binaries. Each binary compiles this module on its own.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Keeps the directories of tests running in parallel in one process apart.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh directory under the system temp directory, removed on drop.
+pub(crate) struct TempDir {
+    /// Removed with everything in it when the `TempDir` drops.
+    path: PathBuf,
+}
+
+impl TempDir {
+    /// Create an empty directory named after `label`, the process id and a counter.
+    pub(crate) fn new(label: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+        let path =
+            std::env::temp_dir().join(format!("ros-env-test-{label}-{}-{id}", std::process::id()));
+
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+
+        Self { path }
+    }
+
+    /// Return the directory, which exists until `self` drops.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The directory of this `ros-env`, for test crates to depend on by path.
+pub(crate) fn ros_env_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Write `content` to `path`, creating its parent directories first.
+pub(crate) fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+
+    fs::write(path, content).expect("write file");
+}
+
+/// Write the `Cargo.toml` that `rosidl_generator_rs` installs for a generated crate.
+pub(crate) fn write_generated_manifest(
+    prefix: &Path,
+    package: &str,
+    include_marker: bool,
+    star_deps: &[&str],
+) {
+    let mut toml = format!(
+        "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nrosidl_runtime_rs = \"0.7\"\n"
+    );
+
+    for dep in star_deps {
+        toml.push_str(&format!("{dep} = \"*\"\n"));
+    }
+
+    if include_marker {
+        toml.push_str("\n[package.metadata.ros-env]\ninclude = true\n");
+    }
+
+    write_file(
+        &prefix.join("share").join(package).join("rust/Cargo.toml"),
+        &toml,
+    );
+}
+
+/// Run `cargo` with `args` in `cwd` and wait for it. Variables from the developer's
+/// shell that would change the result are cleared first, then `envs` are set.
+pub(crate) fn cargo_cmd(cwd: &Path, args: &[&str], envs: &[(&str, &std::ffi::OsStr)]) -> Output {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+
+    cmd.args(args)
+        .current_dir(cwd)
+        // Clear env vars that might be inherited from the developer's shell
+        .env_remove("AMENT_PREFIX_PATH")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        // Plain output, so tests can search it even when the caller forces colors.
+        .env("CARGO_TERM_COLOR", "never")
+        .env("ROS_DISTRO", "jazzy");
+
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    cmd.output().expect("spawn cargo")
+}
+
+/// Panic unless the command succeeded, showing its stdout and stderr under `context`.
+pub(crate) fn assert_success(output: &Output, context: &str) {
+    assert!(
+        output.status.success(),
+        "{context} failed!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

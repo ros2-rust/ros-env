@@ -19,12 +19,32 @@ include = true
 
 By default, crates generated from `rosidl_generator_rs` opt in.
 
+A crate that cannot be included is left out with a cargo warning that says why, for
+instance because its `Cargo.toml` cannot be parsed or because a package it needs is not
+installed.
+
 ## Limitations
 - The [include!()](https://doc.rust-lang.org/std/macro.include.html) macro is literal text inclusion. As such, depending 
   on the number of generated crates found in `AMENT_PREFIX_PATH`, the build times for this crate can be long.
 - The dependencies of the included crates are not included. You cannot dynamically alter cargo dependencies through 
   anything other than features, and features need to be explicitly declared and enabled. As such, this crate must have 
   all expected dependencies itself (hence why this crate has a `serde` dependency for example).
+
+## Troubleshooting
+If a package you expect is missing from `ros_env`, `ros-env` left it out, for instance
+because its manifest does not parse or a package it depends on is not installed. The build
+warns about each package it leaves out, but Cargo only shows build script warnings for path
+dependencies. Run `cargo build -vv` to see them.
+
+## Development & Testing
+Run the build script unit and integration tests without a ROS 2 installation using the shim
+feature:
+
+```bash
+RUSTFLAGS='--cfg ros_distro="humble"' cargo test --features use_ros_shim --test build_unit --test integration
+```
+
+In a sourced ROS 2 environment, a plain `cargo test` runs them as well.
 
 ## AI Policy
 Generative tools are allowed in producing contributions to its projects, with some qualifications:
