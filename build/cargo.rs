@@ -194,9 +194,9 @@ impl ConsumerWorkspace {
     }
 
     /// Read the workspace's dependency graph, resolved for the build script's target with
-    /// default features.
-    pub(crate) fn load_graph(&self) -> Result<CargoMetadata, String> {
-        self.load(MetadataScope::Graph)
+    /// `features`.
+    pub(crate) fn load_graph(&self, features: Features) -> Result<CargoMetadata, String> {
+        self.load(MetadataScope::Graph(features))
     }
 
     /// Run `cargo metadata` on the workspace's `Cargo.toml` for `scope` and parse what it
@@ -206,6 +206,15 @@ impl ConsumerWorkspace {
 
         CargoMetadata::parse(&MetadataQuery::new(&manifest_path, scope)?.run()?)
     }
+}
+
+/// The features a dependency graph is resolved with.
+#[derive(Clone, Copy)]
+pub(crate) enum Features {
+    /// The default features of each package.
+    Default,
+    /// Every feature of every package, with `--all-features`.
+    All,
 }
 
 /// Subset of `cargo metadata --format-version 1` consumed by `ros-env`.
@@ -409,9 +418,9 @@ type Edges<'a> = HashMap<&'a str, Vec<&'a str>>;
 /// A `cargo metadata` query of the consuming workspace.
 ///
 /// An existing lockfile is never written: `--locked` is always passed when a `Cargo.lock`
-/// exists at or above the manifest. The graph includes dev-dependencies that an outer
-/// `cargo build` may not have fetched, so an online retry (still `--locked`) is attempted
-/// unless `CARGO_NET_OFFLINE` forbids network access.
+/// exists at or above the manifest. The graph includes dev-dependencies and optional
+/// dependencies that an outer `cargo build` may not have fetched, so an online retry
+/// (still `--locked`) is attempted unless `CARGO_NET_OFFLINE` forbids network access.
 struct MetadataQuery<'a> {
     /// The workspace's `Cargo.toml`.
     manifest_path: &'a Path,
@@ -518,8 +527,12 @@ impl<'a> MetadataQuery<'a> {
             MetadataScope::Manifests => {
                 command.arg("--no-deps");
             }
-            MetadataScope::Graph => {
+            MetadataScope::Graph(features) => {
                 command.arg("--filter-platform").arg(&self.target);
+
+                if matches!(features, Features::All) {
+                    command.arg("--all-features");
+                }
             }
         }
 
@@ -566,8 +579,8 @@ impl<'a> MetadataQuery<'a> {
 enum MetadataScope {
     /// Only the workspace's own manifests, with `--no-deps`.
     Manifests,
-    /// The dependency graph, resolved for the build script's target.
-    Graph,
+    /// The dependency graph, resolved for the build script's target with these features.
+    Graph(Features),
 }
 
 /// Canonicalize `path` so that paths through symlinks or `..` compare equal, keeping it

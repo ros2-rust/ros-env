@@ -104,9 +104,7 @@ fn select_from_workspace(registry: &InterfaceRegistry) -> (InterfaceSelection, V
                 warning(message);
             }
 
-            let selection = requests.select(registry).unwrap_or_else(|err| fail(err));
-
-            return (selection, Vec::new());
+            return requests.select(registry).unwrap_or_else(|err| fail(err));
         }
         Err(SelectionError::Fatal(err)) => fail(err),
         Err(SelectionError::Fallback(fallback)) => fallback,

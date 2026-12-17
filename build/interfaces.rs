@@ -19,7 +19,7 @@
 //!   `ros_env` exposes, combining the location and the dependencies for codegen.
 
 use super::cargo::{
-    CARGO_WORKSPACE_DIR_ENV_VAR, CargoMetadata, CargoPackage, ConsumerWorkspace,
+    CARGO_WORKSPACE_DIR_ENV_VAR, CargoMetadata, CargoPackage, ConsumerWorkspace, Features,
     rerun_if_path_changed, self_manifest_path,
 };
 use ament_rs::{AMENT_PREFIX_PATH_ENV_VAR, search_paths::get_search_paths};
@@ -114,13 +114,14 @@ impl InterfaceRegistry {
     /// Resolve the requested interfaces plus their transitive `*` dependencies.
     ///
     /// Only the manifests of requested packages and their dependencies are parsed, so a
-    /// broken package elsewhere on `AMENT_PREFIX_PATH` does not affect the build.
+    /// broken package elsewhere on `AMENT_PREFIX_PATH` does not affect the build. Returns
+    /// the selection and a warning for each optional request that had to be skipped.
     pub(crate) fn resolve(
         &self,
         requests: &InterfaceRequests,
-    ) -> Result<InterfaceSelection, String> {
+    ) -> Result<(InterfaceSelection, Vec<String>), String> {
         let (requested, mut missing) = self.installed_requests(&requests.required)?;
-        let (included, missing_dependencies) = self.with_dependencies(requested)?;
+        let (mut included, missing_dependencies) = self.with_dependencies(requested)?;
 
         // Missing packages, requested or needed by one, are reported together.
         missing.extend(missing_dependencies.iter().map(|missing| {
@@ -132,6 +133,23 @@ impl InterfaceRegistry {
 
         fail_if_missing(missing)?;
 
+        // Optional requests are included only with everything they need.
+        let mut warnings = Vec::new();
+
+        for (interface, requesters) in &requests.optional {
+            if included.contains(interface) {
+                continue;
+            }
+
+            match self.resolve_optional_closure(interface) {
+                Ok(closure) => included.extend(closure),
+                Err(reason) => warnings.push(format!(
+                    "skipping optional interface `{interface}` (requested by {}): {reason}",
+                    requested_by(requesters)
+                )),
+            }
+        }
+
         // Requests are validated when parsed, but their dependencies are not.
         if let Some(package) = included.iter().find(|package| !is_module_name(package)) {
             return Err(format!(
@@ -140,7 +158,40 @@ impl InterfaceRegistry {
             ));
         }
 
-        Ok(self.build_selection(included))
+        Ok((self.build_selection(included), warnings))
+    }
+
+    /// Return `root` and its transitive `*` dependencies, or why they cannot all be
+    /// included.
+    fn resolve_optional_closure(&self, root: &str) -> Result<BTreeSet<String>, String> {
+        let Some(installed) = self.crates.get(root) else {
+            return Err(format!("not found on {AMENT_PREFIX_PATH_ENV_VAR}"));
+        };
+
+        if !self.parsed_crate(root)?.include {
+            return Err(format!(
+                "`{}` is not marked with `[package.metadata.{METADATA_TABLE}] include = true`",
+                installed.rust_dir.display()
+            ));
+        }
+
+        // Give up on the first dependency that cannot be included.
+        let (closure, missing) = self.with_dependencies(BTreeSet::from([root.to_owned()]))?;
+
+        if let Some(missing) = missing.first() {
+            return Err(format!(
+                "needs `{}` (required by `{}`), which is not on {AMENT_PREFIX_PATH_ENV_VAR}",
+                missing.dependency, missing.required_by
+            ));
+        }
+
+        if let Some(package) = closure.iter().find(|package| !is_module_name(package)) {
+            return Err(format!(
+                "depends on `{package}`, which is not a valid Rust module name"
+            ));
+        }
+
+        Ok(closure)
     }
 
     /// Return the requested packages that are installed, and a line naming each one that
@@ -531,7 +582,7 @@ impl EnvironmentRequests {
         registry: &InterfaceRegistry,
     ) -> Result<(InterfaceSelection, Vec<String>), String> {
         match self {
-            Self::Packages(requests) => Ok((registry.resolve(requests)?, Vec::new())),
+            Self::Packages(requests) => registry.resolve(requests),
             Self::Everything => Self::select_everything(registry),
         }
     }
@@ -681,11 +732,12 @@ impl WorkspaceRequests {
         })
     }
 
-    /// Select what the workspace and its dependencies declare from `registry`.
+    /// Select what the workspace and its dependencies declare from `registry`. Returns the
+    /// selection and a warning for each optional request that had to be skipped.
     pub(crate) fn select(
         &self,
         registry: &InterfaceRegistry,
-    ) -> Result<InterfaceSelection, String> {
+    ) -> Result<(InterfaceSelection, Vec<String>), String> {
         registry.resolve(self.requests())
     }
 
@@ -713,9 +765,10 @@ impl WorkspaceRequests {
         &mut self,
         workspace: &ConsumerWorkspace,
     ) -> Result<Vec<String>, SelectionError> {
-        let graph = workspace.load_graph()?;
+        // Without default features, this `ros-env` may not be in the graph at all.
+        let all_features_graph = workspace.load_graph(Features::All)?;
 
-        let ros_env_id = match graph.ros_env_package_id(&self_manifest_path()) {
+        let ros_env_id = match all_features_graph.ros_env_package_id(&self_manifest_path()) {
             Ok(id) => id,
             // Several workspaces can share a target directory, and the one owning it does
             // not use this `ros-env`.
@@ -723,27 +776,41 @@ impl WorkspaceRequests {
             Err(err) => return Err(err.into()),
         };
 
-        Ok(self.add_dependency_requests(&graph, &ros_env_id)?)
+        let default_graph = workspace.load_graph(Features::Default)?;
+
+        Ok(self.add_dependency_requests(&default_graph, &all_features_graph, &ros_env_id)?)
     }
 
-    /// Add what the dependencies of the workspace members declare, from the resolved
-    /// dependency `graph` in which this `ros-env` has the package id `ros_env_id`.
+    /// Add what the dependencies of the workspace members declare, from the dependency
+    /// graphs resolved with default features and with `--all-features`, in which this
+    /// `ros-env` has the package id `ros_env_id`.
     ///
     /// Only packages that depend on this `ros-env`, directly or not, and that are built
     /// for the members count. Dev-dependencies are not built by `cargo build`, so they
-    /// do not. Returns warnings for metadata keys this `ros-env` does not know.
+    /// do not. Packages that only count once non-default features are enabled make
+    /// optional requests. Returns warnings for metadata keys this `ros-env` does not know.
     pub(crate) fn add_dependency_requests(
         &mut self,
-        graph: &CargoMetadata,
+        default_graph: &CargoMetadata,
+        all_features_graph: &CargoMetadata,
         ros_env_id: &str,
     ) -> Result<Vec<String>, String> {
         // Only crates that depend on THIS `ros-env` declare interfaces for it. This leaves
-        // out crates using a semver-incompatible `ros-env`, which builds its own set.
-        let declaring = graph.dependents_built_by_members(ros_env_id)?;
-        let members: HashSet<&str> = graph.workspace_members.iter().map(String::as_str).collect();
+        // out crates using a semver-incompatible `ros-env`, which builds its own set. What
+        // counts with default features is required, and what only counts with every feature
+        // enabled is optional.
+        let required = default_graph.dependents_built_by_members(ros_env_id)?;
+        let declaring = all_features_graph.dependents_built_by_members(ros_env_id)?;
+
+        let members: HashSet<&str> = all_features_graph
+            .workspace_members
+            .iter()
+            .map(String::as_str)
+            .collect();
+
         let mut warnings = Vec::new();
 
-        for pkg in &graph.packages {
+        for pkg in &all_features_graph.packages {
             let id = pkg.id.as_str();
 
             // Members were read already, from their own manifests.
@@ -760,7 +827,11 @@ impl WorkspaceRequests {
             warnings.extend(unknown_keys);
 
             for interface in declared.interfaces {
-                self.requests.add_required(interface, &pkg.name);
+                if required.contains(id) {
+                    self.requests.add_required(interface, &pkg.name);
+                } else {
+                    self.requests.add_optional(interface, &pkg.name);
+                }
             }
         }
 
@@ -850,28 +921,56 @@ impl Fallback {
 
 /// Interface packages requested by name, each with the names of whoever requested it so
 /// errors can point back at them.
+///
+/// A missing required package fails the build. Optional requests come from dependencies
+/// that are only built with non-default features: they are included when available and
+/// skipped with a warning when not. A package requested both ways is required.
 #[derive(Debug, Default)]
 pub(crate) struct InterfaceRequests {
     /// Packages the build fails without, each with its requesters.
     required: BTreeMap<String, BTreeSet<String>>,
+    /// Packages included only when they and their dependencies are installed, each with
+    /// its requesters. Never also in `required`.
+    optional: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl InterfaceRequests {
     /// Return whether no ROS interfaces were requested.
     pub(crate) fn is_empty(&self) -> bool {
-        self.required.is_empty()
+        self.required.is_empty() && self.optional.is_empty()
     }
 
-    /// Require `interface`, recording `requester` as one who asked for it.
+    /// Require `interface`, recording `requester` as one who asked for it. An optional
+    /// request for it becomes required and keeps its requesters.
     pub(crate) fn add_required(
         &mut self,
         interface: impl Into<String>,
         requester: impl Into<String>,
     ) {
-        self.required
-            .entry(interface.into())
-            .or_default()
-            .insert(requester.into());
+        let interface = interface.into();
+        let requesters = self.required.entry(interface.clone()).or_default();
+        requesters.insert(requester.into());
+
+        if let Some(optional_requesters) = self.optional.remove(&interface) {
+            requesters.extend(optional_requesters);
+        }
+    }
+
+    /// Request `interface` optionally, recording `requester` as one who asked for it. When
+    /// it is already required, only the requester is added.
+    pub(crate) fn add_optional(
+        &mut self,
+        interface: impl Into<String>,
+        requester: impl Into<String>,
+    ) {
+        let interface = interface.into();
+
+        let requesters = match self.required.get_mut(&interface) {
+            Some(requesters) => requesters,
+            None => self.optional.entry(interface).or_default(),
+        };
+
+        requesters.insert(requester.into());
     }
 }
 

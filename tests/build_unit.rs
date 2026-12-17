@@ -27,6 +27,11 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+/// The metadata of a package that declares `interfaces`, as `cargo metadata` reports it.
+fn declares(interfaces: &[&str]) -> serde_json::Value {
+    json!({ "ros-env": { "interfaces": interfaces } })
+}
+
 /// Deserialize mock `cargo metadata` output, panicking if it does not fit
 /// `CargoMetadata`.
 fn parse_metadata(value: serde_json::Value) -> CargoMetadata {
@@ -281,7 +286,7 @@ fn resolve_parses_lazily_checks_include_marker_and_respects_overlays() {
     // 1. Valid request expands transitive dep and picks overlay over underlay
     let mut reqs = InterfaceRequests::default();
     reqs.add_required("std_msgs", "my_node");
-    let selection = registry.resolve(&reqs).unwrap();
+    let selection = registry.resolve(&reqs).unwrap().0;
     let names: Vec<&str> = selection
         .packages()
         .iter()
@@ -330,6 +335,62 @@ fn resolve_parses_lazily_checks_include_marker_and_respects_overlays() {
     );
     assert!(
         err.contains("`missing_msgs`, required by interface package `stranded_msgs`"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn resolve_includes_available_optional_requests_and_warns_about_the_rest() {
+    let tmp = TempDir::new("registry-optional");
+    let prefix = tmp.path().join("prefix");
+    write_generated_manifest(&prefix, "std_msgs", true, &["builtin_interfaces"]);
+    write_generated_manifest(&prefix, "builtin_interfaces", false, &[]);
+    write_generated_manifest(&prefix, "stranded_msgs", true, &["missing_msgs"]);
+    write_generated_manifest(&prefix, "rclrs", false, &[]);
+    let registry = InterfaceRegistry::discover_from_prefixes(&[prefix]);
+
+    let mut reqs = InterfaceRequests::default();
+    reqs.add_optional("std_msgs", "lib_a");
+    reqs.add_optional("stranded_msgs", "lib_a");
+    reqs.add_optional("nav_msgs", "lib_b");
+    reqs.add_optional("rclrs", "lib_b");
+    let (selection, warnings) = registry.resolve(&reqs).unwrap();
+
+    let names: Vec<&str> = selection
+        .packages()
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, ["builtin_interfaces", "std_msgs"]);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert!(
+        warnings[0].contains("`nav_msgs` (requested by lib_b): not found"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[1].contains("`rclrs`") && warnings[1].contains("include = true"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[2].contains("`stranded_msgs`") && warnings[2].contains("needs `missing_msgs`"),
+        "{warnings:?}"
+    );
+
+    // A package requested both ways is required, whatever the order, and keeps every
+    // requester.
+    let mut reqs = InterfaceRequests::default();
+    reqs.add_optional("nav_msgs", "lib_b");
+    reqs.add_required("nav_msgs", "app");
+    reqs.add_required("std_msgs", "app");
+    reqs.add_optional("std_msgs", "lib_a");
+    assert_eq!(
+        format!("{reqs:?}"),
+        "InterfaceRequests { required: {\"nav_msgs\": {\"app\", \"lib_b\"}, \
+         \"std_msgs\": {\"app\", \"lib_a\"}}, optional: {} }"
+    );
+    let err = registry.resolve(&reqs).err().expect("nav_msgs is required");
+    assert!(
+        err.contains("`nav_msgs`, requested by app, lib_b"),
         "got: {err}"
     );
 }
@@ -410,7 +471,7 @@ fn extract_collects_workspace_and_member_declarations() {
     assert_eq!(
         format!("{:?}", workspace.requests()),
         "InterfaceRequests { required: {\"geometry_msgs\": {\"a\"}, \
-         \"sensor_msgs\": {\"the workspace\"}, \"std_msgs\": {\"a\", \"b\"}} }"
+         \"sensor_msgs\": {\"the workspace\"}, \"std_msgs\": {\"a\", \"b\"}}, optional: {} }"
     );
     assert_eq!(workspace.workspace_root(), Path::new("/ws"));
     assert_eq!(
@@ -466,7 +527,6 @@ fn extract_rejects_unknown_metadata_keys_and_invalid_names() {
 
 #[test]
 fn dependency_declarations_follow_the_graph_to_this_ros_env() {
-    let declares = |interfaces: &[&str]| json!({ "ros-env": { "interfaces": interfaces } });
     let registry = "registry+https://github.com/rust-lang/crates.io-index";
     let manifests = parse_metadata(json!({
         "packages": [{
@@ -534,13 +594,13 @@ fn dependency_declarations_follow_the_graph_to_this_ros_env() {
 
     let mut workspace = WorkspaceRequests::from_metadata(&manifests).unwrap();
     let warnings = workspace
-        .add_dependency_requests(&graph, "ros-env")
+        .add_dependency_requests(&graph, &graph, "ros-env")
         .unwrap();
 
     assert_eq!(
         format!("{:?}", workspace.requests()),
         "InterfaceRequests { required: {\"geometry_msgs\": {\"helper\"}, \
-         \"rcl_interfaces\": {\"rclrs\"}, \"std_msgs\": {\"app\"}} }"
+         \"rcl_interfaces\": {\"rclrs\"}, \"std_msgs\": {\"app\"}}, optional: {} }"
     );
     assert_eq!(
         workspace.local_manifests(),
@@ -553,6 +613,79 @@ fn dependency_declarations_follow_the_graph_to_this_ros_env() {
     assert!(
         warnings[0].contains("`future-key`") && warnings[0].contains("in `rclrs`"),
         "{warnings:?}"
+    );
+}
+
+#[test]
+fn dependency_declarations_only_built_with_features_are_optional() {
+    let manifests = parse_metadata(json!({
+        "packages": [{
+            "id": "app", "name": "app", "manifest_path": "/ws/app/Cargo.toml",
+            "metadata": declares(&["std_msgs"]),
+        }],
+        "workspace_members": ["app"],
+        "workspace_root": "/ws", "target_directory": "/ws/target",
+    }));
+    let packages = json!([
+        { "id": "app", "name": "app", "manifest_path": "/ws/app/Cargo.toml",
+          "metadata": declares(&["std_msgs"]) },
+        // Always built, but only uses ros-env behind one of its own features.
+        { "id": "viz", "name": "viz", "manifest_path": "/reg/viz/Cargo.toml",
+          "source": "registry", "metadata": declares(&["visualization_msgs"]) },
+        // An optional dependency of `app`, off by default.
+        { "id": "nav", "name": "nav", "manifest_path": "/reg/nav/Cargo.toml",
+          "source": "registry", "metadata": declares(&["nav_msgs", "std_msgs"]) },
+        { "id": "ros-env", "name": "ros-env", "manifest_path": "/reg/ros-env/Cargo.toml" },
+    ]);
+    let edge = |pkg: &str| json!({ "pkg": pkg, "dep_kinds": [{ "kind": null }] });
+    let default_graph = parse_metadata(json!({
+        "packages": packages,
+        "workspace_members": ["app"],
+        "workspace_root": "/ws", "target_directory": "/ws/target",
+        "resolve": { "nodes": [
+            { "id": "app", "deps": [edge("ros-env"), edge("viz")] },
+            { "id": "viz", "deps": [] },
+            { "id": "ros-env", "deps": [] },
+        ] },
+    }));
+    let all_features_graph = parse_metadata(json!({
+        "packages": packages,
+        "workspace_members": ["app"],
+        "workspace_root": "/ws", "target_directory": "/ws/target",
+        "resolve": { "nodes": [
+            { "id": "app", "deps": [edge("ros-env"), edge("viz"), edge("nav")] },
+            { "id": "viz", "deps": [edge("ros-env")] },
+            { "id": "nav", "deps": [edge("ros-env")] },
+            { "id": "ros-env", "deps": [] },
+        ] },
+    }));
+
+    let mut workspace = WorkspaceRequests::from_metadata(&manifests).unwrap();
+    workspace
+        .add_dependency_requests(&default_graph, &all_features_graph, "ros-env")
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", workspace.requests()),
+        "InterfaceRequests { required: {\"std_msgs\": {\"app\", \"nav\"}}, \
+         optional: {\"nav_msgs\": {\"nav\"}, \"visualization_msgs\": {\"viz\"}} }"
+    );
+
+    // When ros-env itself is behind a feature, nothing the dependencies declare is
+    // required.
+    let default_graph = parse_metadata(json!({
+        "packages": packages,
+        "workspace_members": ["app"],
+        "workspace_root": "/ws", "target_directory": "/ws/target",
+        "resolve": { "nodes": [{ "id": "app", "deps": [edge("viz")] }, { "id": "viz", "deps": [] }] },
+    }));
+    let mut workspace = WorkspaceRequests::from_metadata(&manifests).unwrap();
+    workspace
+        .add_dependency_requests(&default_graph, &all_features_graph, "ros-env")
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", workspace.requests()),
+        "InterfaceRequests { required: {\"std_msgs\": {\"app\", \"nav\"}}, \
+         optional: {\"nav_msgs\": {\"nav\"}, \"visualization_msgs\": {\"viz\"}} }"
     );
 }
 

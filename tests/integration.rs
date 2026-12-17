@@ -726,6 +726,86 @@ fn dependency_declarations_count_once_the_workspace_declares() {
 }
 
 #[test]
+fn optional_dependency_declarations_are_included_when_installed() {
+    let tmp = TempDir::new("optional-dependency");
+    let min_ros = tmp.path().join("min_ros");
+    let full_ros = tmp.path().join("full_ros");
+    let app = tmp.path().join("app");
+    let nav_lib = tmp.path().join("nav_lib");
+    create_std_and_broken_msgs(&min_ros);
+    create_std_and_broken_msgs(&full_ros);
+    create_mock_interface_crate(
+        &full_ros,
+        "nav_msgs",
+        true,
+        &[],
+        "pub struct Path;\n",
+        "pub struct Path;\n",
+    );
+
+    write_file(
+        &nav_lib.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"nav_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nros-env = {{ path = {:?} }}\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"nav_msgs\"]\n",
+            ros_env_dir()
+        ),
+    );
+    write_file(
+        &nav_lib.join("src/lib.rs"),
+        "pub fn path() -> ros_env::nav_msgs::msg::Path { ros_env::nav_msgs::msg::Path }\n",
+    );
+
+    let write_app_with_nav_features = |default_features: &str| {
+        write_declaring_app(&app, "app", &["std_msgs"], USES_STD_MSGS);
+        let manifest = fs::read_to_string(app.join("Cargo.toml")).unwrap();
+        write_file(
+            &app.join("Cargo.toml"),
+            &manifest.replace(
+                "[dependencies]\n",
+                &format!(
+                    "[features]\ndefault = [{default_features}]\nnav = [\"dep:nav_lib\"]\n\n\
+                     [dependencies]\nnav_lib = {{ path = {nav_lib:?}, optional = true }}\n"
+                ),
+            ),
+        );
+    };
+    let min_prefixes = join_prefixes(&[&min_ros]);
+    let full_prefixes = join_prefixes(&[&full_ros]);
+
+    // Behind a feature that is off by default, `nav_msgs` is optional: skipped with a
+    // warning when it is not installed, and included when it is.
+    write_app_with_nav_features("");
+    let out = cargo_cmd(&app, &["check"], &[("AMENT_PREFIX_PATH", &min_prefixes)]);
+    assert_success(&out, "optional nav_msgs not installed");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "skipping optional interface `nav_msgs` (requested by nav_lib): not found on \
+             AMENT_PREFIX_PATH"
+        ),
+        "stderr:\n{stderr}"
+    );
+
+    let out = cargo_cmd(
+        &app,
+        &["check", "--features", "nav"],
+        &[("AMENT_PREFIX_PATH", &full_prefixes)],
+    );
+    assert_success(&out, "optional nav_msgs installed");
+
+    // A feature enabled by default makes `nav_msgs` required.
+    write_app_with_nav_features("\"nav\"");
+    let out = cargo_cmd(&app, &["check"], &[("AMENT_PREFIX_PATH", &min_prefixes)]);
+    assert_failure_contains(
+        &out,
+        "`nav_msgs`, requested by nav_lib",
+        "optional dependency enabled by default",
+    );
+}
+
+#[test]
 fn plain_cargo_build_finds_the_workspace_from_out_dir() {
     let tmp = TempDir::new("inferred");
     let prefix = tmp.path().join("ros");

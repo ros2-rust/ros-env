@@ -72,11 +72,19 @@ dev-dependencies, and only those that use the same `ros-env` as the workspace. A
 dependency's declaration that this `ros-env` does not know, because the dependency was written
 for a newer one, is ignored with a warning rather than failing the build.
 
+`ros-env` cannot see which features a build enables, so what a dependency declares is only
+required when the dependency is built with default features. A dependency that is built only
+when some non-default feature is enabled makes its declarations optional: they are included
+when installed and skipped with a warning when not. Cargo only shows the warnings of a
+`ros-env` from a registry with `cargo build -vv`, so a skipped interface that the build turns
+out to need usually shows up as an error such as ``could not find `nav_msgs` in `ros_env` ``.
+
 ### Offline builds
 To add what dependencies declare, `ros-env` reads the workspace's dependency graph with
-`cargo metadata`. That needs the manifest of every package in the graph, dev-dependencies
-included, even the ones `cargo build` does not download. `ros-env` reads the graph offline
-first and only downloads what is missing when that fails. It never changes `Cargo.lock`.
+`cargo metadata`. That needs the manifest of every package in the graph, dev-dependencies and
+dependencies behind non-default features included, even the ones `cargo build` does not
+download. `ros-env` reads the graph offline first and only downloads what is missing when
+that fails. It never changes `Cargo.lock`.
 
 Build scripts do not see Cargo's command line, so `--offline`, `--frozen` and
 `--config net.offline=true` do not reach `ros-env`. To build without network access, run
