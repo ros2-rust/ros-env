@@ -1,0 +1,11 @@
+# The manifest of the consumer project that `tests/ros_e2e.rs` builds. The test replaces
+# @ROS_ENV@ with the path to this crate.
+
+[package]
+name = "ros_e2e_consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ros-env = { path = "@ROS_ENV@" }
+rosidl_runtime_rs = "0.7"
