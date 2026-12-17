@@ -12,6 +12,11 @@ keywords = ["ROS", "ROS2", "robotics"]
 build = "build/build.rs"
 exclude = [".github/", "tests/"]
 
+[lib]
+# The doc comments of the generated crates that `ros-env` includes are not doc tests, and
+# `ros-env` has none of its own.
+doctest = false
+
 [dependencies]
 # All the sources we `include!()` depend on this runtime.
 rosidl_runtime_rs = "0.7"
@@ -29,6 +34,11 @@ cargo_toml = "0.22"
 
 # Helper crate for working with AMENT_PREFIX_PATH
 ament_rs = "0.3"
+
+[dev-dependencies]
+# The build script unit tests compile its modules in directly.
+ament_rs = "0.3"
+cargo_toml = "0.22"
 
 [features]
 serde = ["dep:serde", "dep:serde-big-array", "rosidl_runtime_rs/serde"]

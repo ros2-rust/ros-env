@@ -1,57 +1,25 @@
 //! Unit tests for the build script modules, compiled in directly with `#[path]`.
 
+// Not every helper is exercised by the tests.
+#[allow(dead_code)]
+#[path = "../build/cargo.rs"]
+mod cargo;
 #[path = "../build/codegen.rs"]
 mod codegen;
+#[allow(dead_code)]
 #[path = "../build/interfaces.rs"]
 mod interfaces;
+// Each test binary uses only some of the shared helpers.
+#[allow(dead_code)]
+mod common;
 
 use crate::codegen::{render_interfaces, write_if_changed};
-use crate::interfaces::{InterfaceSelection, SelectedInterface};
+use crate::interfaces::{InterfaceRegistry, InterfaceSelection, SelectedInterface};
+use common::{TempDir, write_file, write_generated_manifest};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
-
-/// Keeps the directories of tests running in parallel in one process apart.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// A fresh directory under the system temp directory, removed on drop.
-struct TempDir {
-    /// Removed with everything in it when the `TempDir` drops.
-    path: PathBuf,
-}
-
-impl TempDir {
-    /// Create an empty directory named after `label`, the process id and a counter.
-    fn new(label: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ros-env-unit-{label}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    /// Return the directory, which exists until `self` drops.
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Write `content` to `path`, creating its parent directories first.
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, content).expect("write file");
-}
 
 /// Lay out a generated crate the way `rosidl_generator_rs` installs it and return the
 /// package as codegen sees it.
@@ -69,6 +37,7 @@ fn mock_interface(
             &rust_dir.join(format!("src/{kind}.rs")),
             &format!("pub struct Dummy_{package}_{kind};\n"),
         );
+
         write_file(
             &rust_dir.join(format!("src/{kind}/rmw.rs")),
             &format!("pub struct DummyRmw_{package}_{kind};\n"),
@@ -77,6 +46,7 @@ fn mock_interface(
 
     SelectedInterface {
         name: package.to_owned(),
+        cargo_toml: rust_dir.join("Cargo.toml"),
         rust_dir,
         dependencies: star_deps.iter().map(|dep| (*dep).to_owned()).collect(),
     }
@@ -181,4 +151,61 @@ fn codegen_escapes_quotes_and_rejects_non_utf8_in_include_paths() {
 
     let err = render_interfaces(&selection).unwrap_err();
     assert!(err.contains("UTF-8"), "got: {err}");
+}
+
+#[test]
+fn everything_reports_skipped_packages_and_prefers_overlays() {
+    let tmp = TempDir::new("everything");
+    let overlay = tmp.path().join("overlay");
+    let underlay = tmp.path().join("underlay");
+
+    // Overlay wins over the underlay copy of the same package.
+    write_generated_manifest(&overlay, "std_msgs", true, &["builtin_interfaces"]);
+    write_generated_manifest(&underlay, "std_msgs", true, &[]);
+    // Transitive `*` dependencies are included without the marker.
+    write_generated_manifest(&underlay, "builtin_interfaces", false, &[]);
+    // Unmarked and not depended on: an ordinary ament_cargo package, silently ignored.
+    write_generated_manifest(&underlay, "some_node", false, &[]);
+    // Unparsable manifest, and a package that depends on it.
+    write_file(
+        &underlay.join("share/broken_msgs/rust/Cargo.toml"),
+        "[package\nname = ",
+    );
+    write_generated_manifest(&underlay, "needs_broken_msgs", true, &["broken_msgs"]);
+    // Dependency that is not installed at all.
+    write_generated_manifest(&underlay, "stranded_msgs", true, &["missing_msgs"]);
+    // Not a valid module name.
+    write_generated_manifest(&underlay, "bad-name_msgs", true, &[]);
+
+    let registry = InterfaceRegistry::discover_from_prefixes(&[overlay.clone(), underlay]);
+    let (selection, excluded) = registry.everything();
+
+    let names: Vec<&str> = selection
+        .packages()
+        .iter()
+        .map(|pkg| pkg.name.as_str())
+        .collect();
+    assert_eq!(names, ["builtin_interfaces", "std_msgs"]);
+    let std_msgs = &selection.packages()[1];
+    assert!(
+        std_msgs.rust_dir.starts_with(&overlay),
+        "{:?}",
+        std_msgs.rust_dir
+    );
+    assert_eq!(std_msgs.dependencies, ["builtin_interfaces"]);
+
+    let excluded = excluded.join("\n");
+    for expected in [
+        "`broken_msgs`, failed to parse generated manifest",
+        "broken_msgs/rust/Cargo.toml",
+        "`needs_broken_msgs`, it needs `broken_msgs`",
+        "`stranded_msgs`, it needs `missing_msgs`",
+        "`bad-name_msgs`, its name is not a valid Rust module name",
+    ] {
+        assert!(
+            excluded.contains(expected),
+            "missing `{expected}` in:\n{excluded}"
+        );
+    }
+    assert!(!excluded.contains("some_node"), "{excluded}");
 }
