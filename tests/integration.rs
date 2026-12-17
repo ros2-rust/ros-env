@@ -235,3 +235,175 @@ fn ros_env_interfaces_rejects_non_generated_ament_cargo_package() {
     );
     assert_failure_contains(&out, "include = true", "requesting non-generated crate");
 }
+
+#[test]
+fn unrelated_share_edits_do_not_rebuild_ros_env_but_new_interfaces_do() {
+    let tmp = TempDir::new("no-spurious-rerun");
+    let prefix = tmp.path().join("ros");
+    let app = tmp.path().join("app");
+
+    create_mock_interface_crate(
+        &prefix,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Empty;\n",
+        "pub struct Empty;\n",
+    );
+    create_mock_interface_crate(
+        &prefix,
+        "geometry_msgs",
+        true,
+        &[],
+        "pub struct Point;\n",
+        "pub struct Point;\n",
+    );
+    let rosidl_index = prefix.join("share/ament_index/resource_index/rosidl_interfaces");
+    write_file(&rosidl_index.join("std_msgs"), "");
+    write_file(&rosidl_index.join("geometry_msgs"), "");
+
+    write_app(
+        &app,
+        "pub fn e() -> ros_env::std_msgs::msg::Empty { ros_env::std_msgs::msg::Empty }\n",
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let envs = [
+        ("AMENT_PREFIX_PATH", prefixes.as_os_str()),
+        ("ROS_ENV_INTERFACES", std::ffi::OsStr::new("std_msgs")),
+    ];
+    let out1 = cargo_cmd(&app, &["check"], &envs);
+    assert_success(&out1, "initial cargo check");
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // Touch an unselected package and copy a new non-interface Rust pkg under share/.
+    write_file(
+        &prefix.join("share/geometry_msgs/rust/Cargo.toml"),
+        "[package]\nname = \"geometry_msgs\"\nversion = \"0.1.1\"\nedition = \"2021\"\n\
+         [package.metadata.ros-env]\ninclude = true\n",
+    );
+    write_file(
+        &prefix.join("share/unrelated_node/rust/Cargo.toml"),
+        "[package]\nname = \"unrelated_node\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+
+    let out2 = cargo_cmd(&app, &["check"], &envs);
+    assert_success(&out2, "second cargo check after unrelated changes");
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("Compiling ros-env"),
+        "ros-env should NOT have recompiled on unrelated share/ edits!\nstderr:\n{stderr2}"
+    );
+
+    // Installing a new rosidl interface updates the rosidl_interfaces resource index,
+    // which MUST trigger a rerun of ros-env.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    write_file(&rosidl_index.join("new_overlay_msgs"), "");
+    let out3 = cargo_cmd(&app, &["check"], &envs);
+    assert_success(
+        &out3,
+        "third cargo check after rosidl_interfaces index update",
+    );
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        stderr3.contains("Compiling ros-env"),
+        "ros-env should rerun when rosidl_interfaces index changes!\nstderr:\n{stderr3}"
+    );
+}
+
+#[test]
+fn index_watch_detects_rosidl_interfaces_created_later_without_rebuilding_rust_prefixes() {
+    let tmp = TempDir::new("late-rosidl-index");
+    let overlay_cpp = tmp.path().join("overlay_cpp");
+    let overlay_rust = tmp.path().join("overlay_rust");
+    let underlay = tmp.path().join("underlay");
+    let app = tmp.path().join("app");
+
+    // 1. `overlay_cpp` is a merge-install prefix with a C++ package, no `rosidl_interfaces` yet.
+    write_file(
+        &overlay_cpp.join("share/ament_index/resource_index/packages/some_cpp_pkg"),
+        "",
+    );
+    // 2. `overlay_rust` is a pure-Rust ament_cargo prefix (has `rust_packages/`, no `rosidl_interfaces/`).
+    write_file(
+        &overlay_rust.join("share/ament_index/resource_index/packages/some_rust_pkg"),
+        "",
+    );
+    write_file(
+        &overlay_rust.join("share/ament_index/resource_index/rust_packages/some_rust_pkg"),
+        "",
+    );
+    // 3. `underlay` provides `std_msgs`. Everything on AMENT_PREFIX_PATH is included.
+    create_mock_interface_crate(
+        &underlay,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Empty { pub from_overlay: bool }\n",
+        "pub struct Empty;\n",
+    );
+    write_file(
+        &underlay.join("share/ament_index/resource_index/rosidl_interfaces/std_msgs"),
+        "",
+    );
+
+    write_app(
+        &app,
+        "pub fn e() -> ros_env::std_msgs::msg::Empty { ros_env::std_msgs::msg::Empty { from_overlay: false } }\n",
+    );
+
+    let prefixes = join_prefixes(&[&overlay_cpp, &overlay_rust, &underlay]);
+    let out1 = cargo_cmd(&app, &["check"], &[("AMENT_PREFIX_PATH", &prefixes)]);
+    assert_success(&out1, "initial build");
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // Simulating cargo-ament-build rewriting markers in `overlay_rust` must NOT recompile ros-env!
+    write_file(
+        &overlay_rust.join("share/ament_index/resource_index/packages/some_rust_pkg"),
+        "",
+    );
+    write_file(
+        &overlay_rust.join("share/ament_index/resource_index/rust_packages/some_rust_pkg"),
+        "",
+    );
+    let out2 = cargo_cmd(&app, &["check"], &[("AMENT_PREFIX_PATH", &prefixes)]);
+    assert_success(&out2, "build after cargo-ament-build marker rewrite");
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("Compiling ros-env"),
+        "rewriting rust_packages/packages markers in a Rust prefix should NOT recompile ros-env!\nstderr:\n{stderr2}"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // Now install a shadowing `std_msgs` into `overlay_cpp`, creating `rosidl_interfaces/`
+    // for the first time in that prefix: MUST trigger ros-env rerun and pick up the overlay!
+    create_mock_interface_crate(
+        &overlay_cpp,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Empty { pub from_overlay: bool, pub overlay_only: u8 }\n",
+        "pub struct Empty;\n",
+    );
+    write_file(
+        &overlay_cpp.join("share/ament_index/resource_index/rosidl_interfaces/std_msgs"),
+        "",
+    );
+    write_file(
+        &app.join("src/lib.rs"),
+        "pub fn e() -> ros_env::std_msgs::msg::Empty { ros_env::std_msgs::msg::Empty { from_overlay: true, overlay_only: 1 } }\n",
+    );
+    let out3 = cargo_cmd(&app, &["check"], &[("AMENT_PREFIX_PATH", &prefixes)]);
+    assert_success(
+        &out3,
+        "build after rosidl_interfaces/ created for the first time in overlay_cpp",
+    );
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        stderr3.contains("Compiling ros-env"),
+        "ros-env should have rerun when rosidl_interfaces/ was created in overlay_cpp!\nstderr:\n{stderr3}"
+    );
+}
