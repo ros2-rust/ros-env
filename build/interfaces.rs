@@ -1,10 +1,15 @@
 //! Finds the generated interface crates installed on `AMENT_PREFIX_PATH` and selects
-//! the ones `ros_env` exposes: every one, or those that `ROS_ENV_INTERFACES` requests.
+//! the ones `ros_env` exposes: every one, or those that `ROS_ENV_INTERFACES` or the
+//! consuming Cargo workspace requests.
 //!
 //! The types follow a package from request to codegen:
 //!
 //! - [`EnvironmentRequests`] is what `ROS_ENV_INTERFACES` asks for: every package, or
 //!   [`InterfaceRequests`] naming the packages and who requested each.
+//! - [`WorkspaceRequests`] is what the consuming Cargo workspace and its dependencies
+//!   declare in [`RosEnvMetadata`] tables, also as [`InterfaceRequests`]. When they
+//!   cannot be read, a [`SelectionError`] says whether to fail or to fall back to every
+//!   package.
 //! - [`InterfaceRegistry`] indexes the crates on `AMENT_PREFIX_PATH` by package name, each
 //!   an [`InstalledCrate`] from the first prefix that provides it, which knows where its
 //!   files are.
@@ -13,19 +18,26 @@
 //! - [`InterfaceSelection`] is the result, a [`SelectedInterface`] for each package
 //!   `ros_env` exposes, combining the location and the dependencies for codegen.
 
-use super::cargo::rerun_if_path_changed;
+use super::cargo::{
+    CargoMetadata, CargoPackage, ConsumerWorkspace, rerun_if_path_changed, self_manifest_path,
+};
 use ament_rs::{AMENT_PREFIX_PATH_ENV_VAR, search_paths::get_search_paths};
 use cargo_toml::Manifest;
+use serde::Deserialize;
+use serde_json::Value;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::env::{self, VarError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The table under `[package.metadata]` where generated crates carry the `include`
-/// marker.
+/// The table under `[package.metadata]` and `[workspace.metadata]` that `ros-env` reads.
 pub(crate) const METADATA_TABLE: &str = "ros-env";
-/// Names the interface packages to include instead of every one that is installed.
+/// The key of the `ros-env` metadata table listing the interfaces a package or
+/// workspace needs.
+pub(crate) const METADATA_KEY: &str = "interfaces";
+/// Names the interface packages to include. It takes precedence over what the consuming
+/// workspace declares.
 pub(crate) const ROS_ENV_INTERFACES_ENV_VAR: &str = "ROS_ENV_INTERFACES";
 
 /// Installed crates under `<prefix>/share/<package>/rust/Cargo.toml` after resolving
@@ -582,6 +594,231 @@ impl EnvironmentRequests {
     }
 }
 
+/// Interface requests declared by the consuming Cargo workspace and its dependencies.
+pub(crate) struct WorkspaceRequests {
+    /// The workspace root as `cargo metadata` reports it.
+    workspace_root: PathBuf,
+    /// The manifests of the members and of path dependencies, watched so that a changed
+    /// declaration reruns the build script.
+    local_manifests: Vec<PathBuf>,
+    /// What the workspace and its dependencies declare.
+    requests: InterfaceRequests,
+    /// Whether what the dependencies declare was added, which makes the lockfile worth
+    /// watching too.
+    dependencies_added: bool,
+}
+
+impl WorkspaceRequests {
+    /// Read what the consuming workspace and its dependencies declare, or return why it is
+    /// not selected. Once the workspace has opted in by declaring interfaces itself,
+    /// problems are errors. Returns warnings for metadata keys this `ros-env` does not
+    /// know.
+    pub(crate) fn load() -> Result<(Self, Vec<String>), SelectionError> {
+        let workspace = ConsumerWorkspace::locate()?.ok_or(Fallback::Unlocated)?;
+        let metadata = workspace.load_manifests().map_err(Fallback::Unreadable)?;
+        let mut requests = Self::from_metadata(&metadata)?;
+
+        // A workspace that declares nothing gets everything, as before selection existed.
+        if requests.requests().is_empty() {
+            requests.rerun_if_declarations_change();
+
+            return Err(Fallback::NothingDeclared.into());
+        }
+
+        // The workspace asked for selection, so from here on problems are errors.
+        let warnings = requests.load_dependency_requests(&workspace)?;
+        requests.rerun_if_declarations_change();
+
+        Ok((requests, warnings))
+    }
+
+    /// Collect the interfaces declared in `[workspace.metadata.ros-env]` and in the
+    /// `[package.metadata.ros-env]` of every workspace member.
+    ///
+    /// Needs only `cargo metadata --no-deps`, so it is cheap enough to tell whether the
+    /// workspace opted in to selection at all.
+    pub(crate) fn from_metadata(metadata: &CargoMetadata) -> Result<Self, String> {
+        let mut requests = InterfaceRequests::default();
+
+        let workspace = RosEnvMetadata::parse(
+            metadata.metadata.as_ref(),
+            &format!("`[workspace.metadata.{METADATA_TABLE}]`"),
+        )?;
+
+        for interface in workspace.interfaces {
+            requests.add_required(interface, "the workspace");
+        }
+
+        let mut local_manifests = Vec::new();
+
+        // Then what each member declares in its own manifest.
+        for pkg in metadata.members() {
+            local_manifests.push(pkg.manifest_path.clone());
+
+            for interface in RosEnvMetadata::of_package(pkg)?.interfaces {
+                requests.add_required(interface, &pkg.name);
+            }
+        }
+
+        Ok(Self {
+            workspace_root: metadata.workspace_root.clone(),
+            local_manifests,
+            requests,
+            dependencies_added: false,
+        })
+    }
+
+    /// Select what the workspace and its dependencies declare from `registry`.
+    pub(crate) fn select(
+        &self,
+        registry: &InterfaceRegistry,
+    ) -> Result<InterfaceSelection, String> {
+        registry.resolve(self.requests())
+    }
+
+    /// Return the workspace root as Cargo reported it.
+    pub(crate) fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// Return the local manifests whose declarations were read: the members' and those of
+    /// path dependencies. Registry manifests never change.
+    pub(crate) fn local_manifests(&self) -> &[PathBuf] {
+        &self.local_manifests
+    }
+
+    /// Return what the workspace and, after `add_dependency_requests`, its dependencies
+    /// declare, each interface with who declared it.
+    pub(crate) fn requests(&self) -> &InterfaceRequests {
+        &self.requests
+    }
+
+    /// Check that `CARGO_WORKSPACE_DIR` describes this build and not some other workspace,
+    /// and add what the dependencies of `workspace` declare. Returns warnings for metadata
+    /// keys this `ros-env` does not know.
+    fn load_dependency_requests(
+        &mut self,
+        workspace: &ConsumerWorkspace,
+    ) -> Result<Vec<String>, String> {
+        let graph = workspace.load_graph()?;
+        let ros_env_id = graph.ros_env_package_id(&self_manifest_path())?;
+
+        self.add_dependency_requests(&graph, &ros_env_id)
+    }
+
+    /// Add what the dependencies of the workspace members declare, from the resolved
+    /// dependency `graph` in which this `ros-env` has the package id `ros_env_id`.
+    ///
+    /// Only packages that depend on this `ros-env`, directly or not, and that are built
+    /// for the members count. Dev-dependencies are not built by `cargo build`, so they
+    /// do not. Returns warnings for metadata keys this `ros-env` does not know.
+    pub(crate) fn add_dependency_requests(
+        &mut self,
+        graph: &CargoMetadata,
+        ros_env_id: &str,
+    ) -> Result<Vec<String>, String> {
+        // Only crates that depend on THIS `ros-env` declare interfaces for it. This leaves
+        // out crates using a semver-incompatible `ros-env`, which builds its own set.
+        let declaring = graph.dependents_built_by_members(ros_env_id)?;
+        let members: HashSet<&str> = graph.workspace_members.iter().map(String::as_str).collect();
+        let mut warnings = Vec::new();
+
+        for pkg in &graph.packages {
+            let id = pkg.id.as_str();
+
+            // Members were read already, from their own manifests.
+            if members.contains(id) || !declaring.contains(id) {
+                continue;
+            }
+
+            // Path dependencies can change, so their manifests are watched too.
+            if pkg.source.is_none() {
+                self.local_manifests.push(pkg.manifest_path.clone());
+            }
+
+            let (declared, unknown_keys) = RosEnvMetadata::of_dependency(pkg)?;
+            warnings.extend(unknown_keys);
+
+            for interface in declared.interfaces {
+                self.requests.add_required(interface, &pkg.name);
+            }
+        }
+
+        self.dependencies_added = true;
+
+        Ok(warnings)
+    }
+
+    /// Ask Cargo to rerun when the workspace manifest or one of the local manifests
+    /// changes, so a declaration that is added, changed or removed takes effect. Once what
+    /// the dependencies declare was added, also when the lockfile changes, since the
+    /// dependencies declare interfaces too.
+    ///
+    /// `.cargo/config.toml` is deliberately NOT watched: tools such as `colcon-ros-cargo
+    /// --cargo-config-per-package` rewrite it unconditionally on every build.
+    ///
+    /// Paths that do not exist are skipped. Cargo treats a missing `rerun-if-changed` path
+    /// as always changed, which would rebuild `ros-env` and its dependents on every build.
+    pub(crate) fn rerun_if_declarations_change(&self) {
+        let root = self.workspace_root();
+        let lockfile = self.dependencies_added.then(|| root.join("Cargo.lock"));
+
+        let watched: BTreeSet<PathBuf> = std::iter::once(root.join("Cargo.toml"))
+            .chain(lockfile)
+            .chain(self.local_manifests().iter().cloned())
+            .filter(|path| path.is_file())
+            .collect();
+
+        for path in watched {
+            rerun_if_path_changed(path);
+        }
+    }
+}
+
+/// Why [`WorkspaceRequests::load`] returns no requests.
+pub(crate) enum SelectionError {
+    /// Include every generated interface package instead, as `ros-env` did before
+    /// selection existed.
+    Fallback(Fallback),
+    /// Fail the build with this message.
+    Fatal(String),
+}
+
+impl From<Fallback> for SelectionError {
+    fn from(fallback: Fallback) -> Self {
+        Self::Fallback(fallback)
+    }
+}
+
+impl From<String> for SelectionError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+/// Why the interfaces the consuming workspace declares are not selected, so that every
+/// generated interface package is included instead.
+pub(crate) enum Fallback {
+    /// `CARGO_WORKSPACE_DIR` is not set.
+    Unlocated,
+    /// The workspace's manifests could not be read, for this reason.
+    Unreadable(String),
+    /// The workspace does not declare any interfaces, so it did not opt in to selection.
+    NothingDeclared,
+}
+
+impl Fallback {
+    /// Return the warning that explains this fallback, if it needs one.
+    pub(crate) fn warning(&self) -> Option<String> {
+        match self {
+            Self::Unreadable(err) => Some(format!(
+                "{err}\nIncluding every generated interface package instead."
+            )),
+            Self::Unlocated | Self::NothingDeclared => None,
+        }
+    }
+}
+
 /// Interface packages requested by name, each with the names of whoever requested it so
 /// errors can point back at them.
 #[derive(Debug, Default)]
@@ -608,6 +845,106 @@ impl InterfaceRequests {
             .insert(requester.into());
     }
 }
+
+/// Schema for `[package.metadata.ros-env]` and `[workspace.metadata.ros-env]`.
+///
+/// Unknown fields are rejected in the consuming workspace so typos such as
+/// `interface = [...]` fail immediately instead of silently producing an incomplete
+/// `ros_env`. Dependencies may use keys that a later `ros-env` added, so there they are
+/// only warned about, see [`KNOWN_METADATA_KEYS`].
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RosEnvMetadata {
+    /// The interface packages the package or workspace needs.
+    interfaces: Vec<String>,
+    /// The marker on generated interface crates themselves.
+    #[serde(rename = "include")]
+    _include: Option<bool>,
+}
+
+impl RosEnvMetadata {
+    /// Parse the `ros-env` table in the manifest of the workspace member `pkg`, rejecting
+    /// unknown keys and invalid package names.
+    fn of_package(pkg: &CargoPackage) -> Result<Self, String> {
+        Self::parse(pkg.metadata.as_ref(), &Self::package_table(&pkg.name))
+    }
+
+    /// Parse the `ros-env` table in the manifest of the dependency `pkg`. Keys this
+    /// `ros-env` does not know are left out with a warning, which is returned, since a
+    /// newer `ros-env` may support them.
+    fn of_dependency(pkg: &CargoPackage) -> Result<(Self, Option<String>), String> {
+        let declaration = Self::package_table(&pkg.name);
+        let mut warning = None;
+
+        let metadata = pkg.metadata.as_ref().map(|metadata| {
+            let (known, unknown) = Self::without_unknown_keys(metadata);
+
+            if !unknown.is_empty() {
+                warning = Some(format!(
+                    "ignoring {declaration} key(s) {}, which this `ros-env` does not know. \
+                     A newer `ros-env` may support them.",
+                    unknown.join(", ")
+                ));
+            }
+
+            known
+        });
+
+        Ok((Self::parse(metadata.as_ref(), &declaration)?, warning))
+    }
+
+    /// Name the `ros-env` table in the manifest of the package `name`, for messages.
+    fn package_table(name: &str) -> String {
+        format!("`[package.metadata.{METADATA_TABLE}]` in `{name}`")
+    }
+
+    /// Parse the `ros-env` table of a package's or workspace's `metadata`, rejecting
+    /// unknown keys and invalid package names. `declaration` names the table in errors.
+    fn parse(metadata: Option<&Value>, declaration: &str) -> Result<Self, String> {
+        let Some(raw) = metadata.and_then(|m| m.get(METADATA_TABLE)) else {
+            return Ok(Self::default());
+        };
+
+        let mut parsed: Self = serde_json::from_value(raw.clone())
+            .map_err(|err| format!("invalid {declaration}: {err}"))?;
+
+        // Validate the names here so that an error names the table they come from.
+        parsed.interfaces = parsed
+            .interfaces
+            .iter()
+            .map(|interface| {
+                validated_interface(interface, &format!("{declaration} `{METADATA_KEY}`"))
+            })
+            .collect::<Result<_, _>>()?;
+
+        Ok(parsed)
+    }
+
+    /// Split a package's `metadata` into a copy whose `ros-env` table only has keys this
+    /// `ros-env` knows, and the unknown keys that were removed.
+    fn without_unknown_keys(metadata: &Value) -> (Value, Vec<String>) {
+        let mut metadata = metadata.clone();
+        let mut unknown = Vec::new();
+
+        if let Some(table) = metadata
+            .get_mut(METADATA_TABLE)
+            .and_then(Value::as_object_mut)
+        {
+            unknown = table
+                .keys()
+                .filter(|key| !KNOWN_METADATA_KEYS.contains(&key.as_str()))
+                .map(|key| format!("`{key}`"))
+                .collect();
+
+            table.retain(|key, _| KNOWN_METADATA_KEYS.contains(&key.as_str()));
+        }
+
+        (metadata, unknown)
+    }
+}
+
+/// The keys [`RosEnvMetadata`] accepts.
+const KNOWN_METADATA_KEYS: &[&str] = &[METADATA_KEY, "include"];
 
 /// An installed crate discovered at `<prefix>/share/<package>/rust/Cargo.toml`.
 struct InstalledCrate {

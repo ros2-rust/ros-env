@@ -11,9 +11,15 @@ use std::env;
 use std::fmt::Display;
 
 use crate::{
-    cargo::{output_path, rerun_if_environment_changed, warning},
+    cargo::{
+        CARGO_NET_OFFLINE_ENV_VAR, CARGO_WORKSPACE_DIR_ENV_VAR, output_path,
+        rerun_if_environment_changed, warning,
+    },
     codegen::{render_interfaces, write_if_changed},
-    interfaces::{EnvironmentRequests, InterfaceRegistry, ROS_ENV_INTERFACES_ENV_VAR},
+    interfaces::{
+        EnvironmentRequests, InterfaceRegistry, InterfaceSelection, ROS_ENV_INTERFACES_ENV_VAR,
+        SelectionError, WorkspaceRequests,
+    },
 };
 
 /// Stop the build with a diagnostic owned by `ros-env`.
@@ -23,8 +29,7 @@ fn fail(message: impl Display) -> ! {
 }
 
 /// Generate `$OUT_DIR/interfaces.rs` with a module for each interface package that
-/// `ROS_ENV_INTERFACES` names, or for every generated interface package on
-/// `AMENT_PREFIX_PATH` when it is unset.
+/// `ROS_ENV_INTERFACES` names or, when it is unset, that `select_from_workspace` picks.
 fn main() {
     // `src/shim.rs` provides the packages instead, so there is nothing to do.
     if env::var_os("CARGO_FEATURE_USE_ROS_SHIM").is_some() {
@@ -33,6 +38,8 @@ fn main() {
 
     rerun_if_environment_changed(AMENT_PREFIX_PATH_ENV_VAR);
     rerun_if_environment_changed(ROS_ENV_INTERFACES_ENV_VAR);
+    rerun_if_environment_changed(CARGO_WORKSPACE_DIR_ENV_VAR);
+    rerun_if_environment_changed(CARGO_NET_OFFLINE_ENV_VAR);
 
     let out_file = output_path("interfaces.rs");
 
@@ -59,10 +66,10 @@ fn main() {
         return;
     };
 
-    // `ROS_ENV_INTERFACES` selects the packages, and without it every package is included.
+    // `ROS_ENV_INTERFACES` takes precedence over what the workspace declares.
     let (selection, warnings) = match environment_requests {
         Some(requests) => requests.select(&registry).unwrap_or_else(|err| fail(err)),
-        None => registry.include_everything(),
+        None => select_from_workspace(&registry),
     };
 
     for message in warnings {
@@ -74,4 +81,36 @@ fn main() {
 
     let source = render_interfaces(&selection).unwrap_or_else(|err| fail(err));
     write_if_changed(&out_file, &source).unwrap_or_else(|err| fail(err));
+}
+
+/// Select the interfaces the consuming workspace and its dependencies declare, or
+/// everything when the workspace itself does not declare any or cannot be read. Returns
+/// the selection and the warnings left to show.
+///
+/// Selection is opt-in: only a workspace that declares interfaces itself, in
+/// `[workspace.metadata.ros-env]` or in a member's `[package.metadata.ros-env]`, gets it.
+/// What dependencies declare only counts once it does.
+/// Telling whether it does needs only `cargo metadata --no-deps`, which cannot fail on
+/// the network or the lockfile, so a workspace that did not opt in never sees an error
+/// from here.
+fn select_from_workspace(registry: &InterfaceRegistry) -> (InterfaceSelection, Vec<String>) {
+    let fallback = match WorkspaceRequests::load() {
+        Ok((requests, warnings)) => {
+            // Shown before resolving, which can fail the build.
+            for message in warnings {
+                warning(message);
+            }
+
+            let selection = requests.select(registry).unwrap_or_else(|err| fail(err));
+
+            return (selection, Vec::new());
+        }
+        Err(SelectionError::Fatal(err)) => fail(err),
+        Err(SelectionError::Fallback(fallback)) => fallback,
+    };
+
+    let (selection, excluded) = registry.include_everything();
+    let warnings = fallback.warning().into_iter().chain(excluded).collect();
+
+    (selection, warnings)
 }

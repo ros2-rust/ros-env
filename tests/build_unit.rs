@@ -13,16 +13,25 @@ mod interfaces;
 #[allow(dead_code)]
 mod common;
 
+use crate::cargo::{CargoMetadata, ConsumerWorkspace};
 use crate::codegen::{render_interfaces, write_if_changed};
 use crate::interfaces::{
     EnvironmentRequests, InterfaceRegistry, InterfaceRequests, InterfaceSelection,
-    SelectedInterface,
+    SelectedInterface, WorkspaceRequests,
 };
 use common::{TempDir, write_file, write_generated_manifest};
+use serde_json::json;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+
+/// Deserialize mock `cargo metadata` output, panicking if it does not fit
+/// `CargoMetadata`.
+fn parse_metadata(value: serde_json::Value) -> CargoMetadata {
+    serde_json::from_value(value).expect("valid mock CargoMetadata JSON")
+}
 
 /// Lay out a generated crate the way `rosidl_generator_rs` installs it and return the
 /// package as codegen sees it.
@@ -322,5 +331,227 @@ fn resolve_parses_lazily_checks_include_marker_and_respects_overlays() {
     assert!(
         err.contains("`missing_msgs`, required by interface package `stranded_msgs`"),
         "got: {err}"
+    );
+}
+
+#[test]
+fn explicit_dir_requires_an_absolute_path_with_a_manifest() {
+    let tmp = TempDir::new("explicit-ws");
+    let ws = tmp.path().join("ws");
+    write_file(&ws.join("Cargo.toml"), "[workspace]\n");
+
+    assert_eq!(ConsumerWorkspace::explicit_dir(None), Ok(None));
+    assert_eq!(
+        ConsumerWorkspace::explicit_dir(Some(OsStr::new(""))),
+        Ok(None)
+    );
+    assert_eq!(
+        ConsumerWorkspace::explicit_dir(Some(ws.as_os_str())),
+        Ok(Some(ws.clone()))
+    );
+
+    let err = ConsumerWorkspace::explicit_dir(Some(OsStr::new("relative/ws"))).unwrap_err();
+    assert!(err.contains("relative"), "got: {err}");
+
+    let err = ConsumerWorkspace::explicit_dir(Some(tmp.path().as_os_str())).unwrap_err();
+    assert!(err.contains("does not contain a Cargo.toml"), "got: {err}");
+}
+
+#[test]
+fn ros_env_package_id_finds_this_ros_env_in_the_graph() {
+    let tmp = TempDir::new("validate");
+    let ros_env = tmp.path().join("ros-env/Cargo.toml");
+    let app = tmp.path().join("app/Cargo.toml");
+    write_file(&ros_env, "");
+    write_file(&app, "");
+
+    let graph = parse_metadata(json!({
+        "packages": [
+            { "id": "app", "name": "app", "manifest_path": app },
+            { "id": "ros-env", "name": "ros-env", "manifest_path": ros_env },
+        ],
+        "workspace_members": ["app"],
+        "workspace_root": tmp.path().join("app"),
+    }));
+    assert_eq!(graph.ros_env_package_id(&ros_env), Ok("ros-env".to_owned()));
+
+    let unrelated = parse_metadata(json!({
+        "packages": [{ "id": "app", "name": "app", "manifest_path": app }],
+        "workspace_members": ["app"],
+        "workspace_root": tmp.path().join("app"),
+    }));
+    let err = unrelated.ros_env_package_id(&ros_env).unwrap_err();
+    assert!(
+        err.contains("does not depend on this `ros-env`"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn extract_collects_workspace_and_member_declarations() {
+    let metadata = parse_metadata(json!({
+        "packages": [
+            {
+                "id": "a", "name": "a", "manifest_path": "/ws/a/Cargo.toml",
+                "metadata": { "ros-env": { "interfaces": ["std_msgs", "geometry_msgs"] } },
+            },
+            {
+                "id": "b", "name": "b", "manifest_path": "/ws/b/Cargo.toml",
+                "metadata": { "ros-env": { "interfaces": ["std_msgs"] } },
+            },
+            { "id": "c", "name": "c", "manifest_path": "/ws/c/Cargo.toml" },
+        ],
+        "workspace_members": ["a", "b", "c"],
+        "workspace_root": "/ws",
+        "metadata": { "ros-env": { "interfaces": ["sensor_msgs"] } },
+    }));
+
+    let workspace = WorkspaceRequests::from_metadata(&metadata).unwrap();
+    assert_eq!(
+        format!("{:?}", workspace.requests()),
+        "InterfaceRequests { required: {\"geometry_msgs\": {\"a\"}, \
+         \"sensor_msgs\": {\"the workspace\"}, \"std_msgs\": {\"a\", \"b\"}} }"
+    );
+    assert_eq!(workspace.workspace_root(), Path::new("/ws"));
+    assert_eq!(
+        workspace.local_manifests(),
+        [
+            PathBuf::from("/ws/a/Cargo.toml"),
+            PathBuf::from("/ws/b/Cargo.toml"),
+            PathBuf::from("/ws/c/Cargo.toml"),
+        ]
+    );
+
+    // A workspace that declares nothing has no requests, so it is not opted in.
+    let undeclared = parse_metadata(json!({
+        "packages": [{ "id": "c", "name": "c", "manifest_path": "/ws/c/Cargo.toml" }],
+        "workspace_members": ["c"],
+        "workspace_root": "/ws",
+    }));
+    assert!(
+        WorkspaceRequests::from_metadata(&undeclared)
+            .unwrap()
+            .requests()
+            .is_empty()
+    );
+}
+
+#[test]
+fn extract_rejects_unknown_metadata_keys_and_invalid_names() {
+    let declaring = |ros_env: serde_json::Value| {
+        parse_metadata(json!({
+            "packages": [{
+                "id": "a", "name": "a", "manifest_path": "/ws/a/Cargo.toml",
+                "metadata": { "ros-env": ros_env },
+            }],
+            "workspace_members": ["a"],
+            "workspace_root": "/ws",
+        }))
+    };
+
+    let err = WorkspaceRequests::from_metadata(&declaring(json!({ "interface": ["std_msgs"] })))
+        .err()
+        .expect("typo should be rejected");
+    assert!(err.contains("unknown field `interface`"), "got: {err}");
+    assert!(err.contains("in `a`"), "got: {err}");
+
+    let err = WorkspaceRequests::from_metadata(&declaring(json!({ "interfaces": ["std-msgs"] })))
+        .err()
+        .expect("invalid name should be rejected");
+    assert!(err.contains("Did you mean `std_msgs`?"), "got: {err}");
+
+    // The marker generated interface crates carry is allowed.
+    assert!(WorkspaceRequests::from_metadata(&declaring(json!({ "include": true }))).is_ok());
+}
+
+#[test]
+fn dependency_declarations_follow_the_graph_to_this_ros_env() {
+    let declares = |interfaces: &[&str]| json!({ "ros-env": { "interfaces": interfaces } });
+    let registry = "registry+https://github.com/rust-lang/crates.io-index";
+    let manifests = parse_metadata(json!({
+        "packages": [{
+            "id": "app", "name": "app", "manifest_path": "/ws/app/Cargo.toml",
+            "metadata": declares(&["std_msgs"]),
+        }],
+        "workspace_members": ["app"],
+        "workspace_root": "/ws",
+    }));
+    let graph = parse_metadata(json!({
+        "packages": [
+            {
+                "id": "app", "name": "app", "manifest_path": "/ws/app/Cargo.toml",
+                "metadata": declares(&["std_msgs"]),
+            },
+            // A registry dependency declaring what it uses, plus a key from a newer ros-env.
+            {
+                "id": "rclrs", "name": "rclrs", "manifest_path": "/reg/rclrs/Cargo.toml",
+                "source": registry,
+                "metadata": { "ros-env": { "interfaces": ["rcl_interfaces"], "future-key": 1 } },
+            },
+            // A path dependency, whose manifest can change.
+            {
+                "id": "helper", "name": "helper", "manifest_path": "/libs/helper/Cargo.toml",
+                "metadata": declares(&["geometry_msgs"]),
+            },
+            // Does not depend on ros-env.
+            {
+                "id": "unrelated", "name": "unrelated", "manifest_path": "/reg/u/Cargo.toml",
+                "source": registry, "metadata": declares(&["nav_msgs"]),
+            },
+            // Only a dev-dependency, not built by `cargo build`.
+            {
+                "id": "test_helper", "name": "test_helper", "manifest_path": "/reg/t/Cargo.toml",
+                "source": registry, "metadata": declares(&["test_msgs"]),
+            },
+            // Depends on a semver-incompatible ros-env, which selects for itself.
+            {
+                "id": "old_lib", "name": "old_lib", "manifest_path": "/reg/o/Cargo.toml",
+                "source": registry, "metadata": declares(&["old_msgs"]),
+            },
+            { "id": "ros-env", "name": "ros-env", "manifest_path": "/reg/ros-env/Cargo.toml" },
+            { "id": "ros-env-old", "name": "ros-env", "manifest_path": "/reg/old/Cargo.toml" },
+        ],
+        "workspace_members": ["app"],
+        "workspace_root": "/ws",
+        "resolve": { "nodes": [
+            { "id": "app", "deps": [
+                { "pkg": "ros-env", "dep_kinds": [{ "kind": null }] },
+                { "pkg": "rclrs", "dep_kinds": [{ "kind": null }] },
+                { "pkg": "helper", "dep_kinds": [{ "kind": null }] },
+                { "pkg": "unrelated", "dep_kinds": [{ "kind": null }] },
+                { "pkg": "test_helper", "dep_kinds": [{ "kind": "dev" }] },
+                { "pkg": "old_lib", "dep_kinds": [{ "kind": null }] },
+            ] },
+            { "id": "rclrs", "deps": [{ "pkg": "ros-env", "dep_kinds": [{ "kind": null }] }] },
+            { "id": "helper", "deps": [{ "pkg": "rclrs", "dep_kinds": [{ "kind": null }] }] },
+            { "id": "unrelated", "deps": [] },
+            { "id": "test_helper", "deps": [{ "pkg": "ros-env", "dep_kinds": [{ "kind": null }] }] },
+            { "id": "old_lib", "deps": [{ "pkg": "ros-env-old", "dep_kinds": [{ "kind": null }] }] },
+            { "id": "ros-env", "deps": [] },
+            { "id": "ros-env-old", "deps": [] },
+        ] },
+    }));
+
+    let mut workspace = WorkspaceRequests::from_metadata(&manifests).unwrap();
+    let warnings = workspace
+        .add_dependency_requests(&graph, "ros-env")
+        .unwrap();
+
+    assert_eq!(
+        format!("{:?}", workspace.requests()),
+        "InterfaceRequests { required: {\"geometry_msgs\": {\"helper\"}, \
+         \"rcl_interfaces\": {\"rclrs\"}, \"std_msgs\": {\"app\"}} }"
+    );
+    assert_eq!(
+        workspace.local_manifests(),
+        [
+            PathBuf::from("/ws/app/Cargo.toml"),
+            PathBuf::from("/libs/helper/Cargo.toml"),
+        ]
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("`future-key`") && warnings[0].contains("in `rclrs`"),
+        "{warnings:?}"
     );
 }

@@ -28,6 +28,58 @@ a generated interface package is installed into a prefix that is already on
 `AMENT_PREFIX_PATH`, which is common with `colcon build --merge-install`. It finds the latter
 through the ament resource index rather than by watching all of `share/`.
 
+## Declaring interfaces in `Cargo.toml` (experimental)
+A Cargo workspace can list the interface packages it uses instead of setting
+`ROS_ENV_INTERFACES`, either for one package:
+
+```toml
+[package.metadata.ros-env]
+interfaces = ["std_msgs", "sensor_msgs"]
+```
+
+or for every member of a workspace:
+
+```toml
+[workspace.metadata.ros-env]
+interfaces = ["std_msgs", "sensor_msgs"]
+```
+
+`ros-env` reads these through `cargo metadata`, from the directory in the
+`CARGO_WORKSPACE_DIR` environment variable. Cargo can set it for you from the
+`.cargo/config.toml` next to your workspace's `Cargo.toml`:
+
+```toml
+[env]
+CARGO_WORKSPACE_DIR = { value = "", relative = true }
+```
+
+Only the declared packages and the packages they depend on are included, and a declared
+package that is not installed fails the build. Selection is opt-in: a workspace that declares
+nothing keeps including every package, whatever `CARGO_WORKSPACE_DIR` says.
+
+Libraries that use `ros-env` should declare the interfaces they use in the same way. Once a
+workspace declares anything, the declarations of its dependencies are added to its own, so it
+only has to list what it uses directly. Only dependencies built by `cargo build` count, not
+dev-dependencies, and only those that use the same `ros-env` as the workspace. A key in a
+dependency's declaration that this `ros-env` does not know, because the dependency was written
+for a newer one, is ignored with a warning rather than failing the build.
+
+### Offline builds
+To add what dependencies declare, `ros-env` reads the workspace's dependency graph with
+`cargo metadata`. That needs the manifest of every package in the graph, dev-dependencies
+included, even the ones `cargo build` does not download. `ros-env` reads the graph offline
+first and only downloads what is missing when that fails. It never changes `Cargo.lock`.
+
+Build scripts do not see Cargo's command line, so `--offline`, `--frozen` and
+`--config net.offline=true` do not reach `ros-env`. To build without network access, run
+`cargo fetch` beforehand, which downloads every package in the graph, and then either set
+`CARGO_NET_OFFLINE=true` or add this to the workspace's `.cargo/config.toml`:
+
+```toml
+[net]
+offline = true
+```
+
 ## Selecting interfaces with `ROS_ENV_INTERFACES`
 Including every package on `AMENT_PREFIX_PATH` makes build times grow with the size of the
 ROS installation. To include only what a build uses, name the interface packages in the
@@ -42,7 +94,8 @@ not a generated interface package, fails the build. `ROS_ENV_INTERFACES=*` inclu
 everything, like leaving it unset, except that the build stops if nothing at all can be
 included.
 
-This also suits build systems other than Cargo, which know their own dependency graph. With
+It takes precedence over declarations in `Cargo.toml`, and also suits build systems other
+than Cargo, which know their own dependency graph. With
 Bazel's `rules_rust`, pass it alongside `AMENT_PREFIX_PATH`, for instance through the
 `build_script_env` of a `crate.annotation` for `ros-env`. `rosidl_runtime_rs` needs
 `ROS_DISTRO` in its own build script environment as well.
@@ -58,8 +111,9 @@ Bazel's `rules_rust`, pass it alongside `AMENT_PREFIX_PATH`, for instance throug
 If a package you expect is missing from `ros_env`, `ros-env` left it out, for instance
 because its manifest does not parse or a package it depends on is not installed. The build
 warns about each package it leaves out, but Cargo only shows build script warnings for path
-dependencies. Run `cargo build -vv` to see them. Naming the packages you need in
-`ROS_ENV_INTERFACES` turns this into an error that says what is wrong.
+dependencies. Run `cargo build -vv` to see them. Declaring the interfaces you need in
+`Cargo.toml`, or naming them in `ROS_ENV_INTERFACES`, turns this into an error that says
+what is wrong.
 
 ## Development & Testing
 Run the build script unit and integration tests without a ROS 2 installation using the shim

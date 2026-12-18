@@ -7,6 +7,7 @@ mod common;
 use common::{
     TempDir, assert_success, cargo_cmd, ros_env_dir, write_file, write_generated_manifest,
 };
+use std::fs;
 use std::path::Path;
 use std::process::Output;
 
@@ -51,17 +52,51 @@ fn assert_failure_contains(output: &Output, needle: &str, context: &str) {
 
 /// A crate depending on ros-env by path, with `lib_rs` as its library source.
 fn write_app(app: &Path, lib_rs: &str) {
-    write_file(
-        &app.join("Cargo.toml"),
-        &format!(
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-             [dependencies]\nros-env = {{ path = {:?} }}\n",
-            ros_env_dir()
-        ),
+    write_declaring_app(app, "app", &[], lib_rs);
+}
+
+/// A crate named `name` depending on ros-env by path that declares `interfaces`.
+fn write_declaring_app(app: &Path, name: &str, interfaces: &[&str], lib_rs: &str) {
+    let mut manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nros-env = {{ path = {:?} }}\n",
+        ros_env_dir()
     );
 
+    if !interfaces.is_empty() {
+        manifest.push_str(&format!(
+            "\n[package.metadata.ros-env]\ninterfaces = {interfaces:?}\n"
+        ));
+    }
+
+    write_file(&app.join("Cargo.toml"), &manifest);
     write_file(&app.join("src/lib.rs"), lib_rs);
 }
+
+/// `std_msgs` that compiles, and `broken_msgs` that breaks the build if it is included.
+fn create_std_and_broken_msgs(prefix: &Path) {
+    create_mock_interface_crate(
+        prefix,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Empty;\n",
+        "pub struct Empty;\n",
+    );
+
+    create_mock_interface_crate(
+        prefix,
+        "broken_msgs",
+        true,
+        &[],
+        "THIS IS INVALID RUST SYNTAX {{{{",
+        "",
+    );
+}
+
+/// A `lib.rs` that only compiles when `ros_env` includes `std_msgs`.
+const USES_STD_MSGS: &str =
+    "pub fn e() -> ros_env::std_msgs::msg::Empty { ros_env::std_msgs::msg::Empty }\n";
 
 #[test]
 fn edition_2021_compiles_bare_extern_c_and_transitive_deps_with_overlay() {
@@ -406,4 +441,286 @@ fn index_watch_detects_rosidl_interfaces_created_later_without_rebuilding_rust_p
         stderr3.contains("Compiling ros-env"),
         "ros-env should have rerun when rosidl_interfaces/ was created in overlay_cpp!\nstderr:\n{stderr3}"
     );
+}
+
+#[test]
+fn cargo_workspace_dir_selects_what_the_workspace_declares() {
+    let tmp = TempDir::new("declared");
+    let prefix = tmp.path().join("ros");
+    let app = tmp.path().join("app");
+    let ws = tmp.path().join("ws");
+    create_std_and_broken_msgs(&prefix);
+    let prefixes = join_prefixes(&[&prefix]);
+
+    // 1. A package declaring `std_msgs` itself.
+    write_declaring_app(&app, "app", &["std_msgs"], USES_STD_MSGS);
+    let out = cargo_cmd(
+        &app,
+        &["check"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("CARGO_WORKSPACE_DIR", app.as_os_str()),
+        ],
+    );
+    assert_success(&out, "package declaring std_msgs");
+
+    // 2. A virtual workspace declaring it for all of its members.
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m\"]\nresolver = \"2\"\n\n\
+         [workspace.metadata.ros-env]\ninterfaces = [\"std_msgs\"]\n",
+    );
+    write_declaring_app(&ws.join("m"), "m", &[], USES_STD_MSGS);
+    let out = cargo_cmd(
+        &ws,
+        &["check"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("CARGO_WORKSPACE_DIR", ws.as_os_str()),
+        ],
+    );
+    assert_success(&out, "workspace declaring std_msgs");
+
+    // 3. Declaring a package that is not installed fails, naming who asked for it.
+    write_declaring_app(&app, "app", &["std_msgs", "nav_msgs"], USES_STD_MSGS);
+    let out = cargo_cmd(
+        &app,
+        &["check"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("CARGO_WORKSPACE_DIR", app.as_os_str()),
+        ],
+    );
+    assert_failure_contains(
+        &out,
+        "`nav_msgs`, requested by app",
+        "missing declared package",
+    );
+}
+
+#[test]
+fn workspace_without_declarations_still_includes_everything() {
+    let tmp = TempDir::new("undeclared");
+    let prefix = tmp.path().join("ros");
+    let app = tmp.path().join("app");
+    create_mock_interface_crate(
+        &prefix,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Empty;\n",
+        "pub struct Empty;\n",
+    );
+    create_mock_interface_crate(
+        &prefix,
+        "geometry_msgs",
+        true,
+        &[],
+        "pub struct Point;\n",
+        "pub struct Point;\n",
+    );
+    write_app(
+        &app,
+        "pub fn p() -> ros_env::geometry_msgs::msg::Point { ros_env::geometry_msgs::msg::Point }\n",
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let out = cargo_cmd(
+        &app,
+        &["check"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("CARGO_WORKSPACE_DIR", app.as_os_str()),
+        ],
+    );
+    assert_success(&out, "CARGO_WORKSPACE_DIR without declarations");
+}
+
+#[test]
+fn cargo_workspace_dir_of_another_workspace_fails_only_when_it_declares() {
+    let tmp = TempDir::new("wrong-ws-dir");
+    let prefix = tmp.path().join("ros");
+    let app = tmp.path().join("app");
+    let unrelated = tmp.path().join("unrelated");
+
+    create_mock_interface_crate(
+        &prefix,
+        "std_msgs",
+        true,
+        &[],
+        "pub struct Empty;\n",
+        "pub struct Empty;\n",
+    );
+    write_file(
+        &unrelated.join("Cargo.toml"),
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.ros-env]\ninterfaces = [\"std_msgs\"]\n",
+    );
+    write_file(&unrelated.join("src/lib.rs"), "");
+    write_app(&app, USES_STD_MSGS);
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let out = cargo_cmd(
+        &app,
+        &["check"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("CARGO_WORKSPACE_DIR", unrelated.as_os_str()),
+        ],
+    );
+    assert_failure_contains(
+        &out,
+        "does not depend on",
+        "CARGO_WORKSPACE_DIR of another, declaring workspace",
+    );
+
+    // The same mistake with a workspace that declares nothing changes nothing.
+    write_file(
+        &unrelated.join("Cargo.toml"),
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let out = cargo_cmd(
+        &app,
+        &["check"],
+        &[
+            ("AMENT_PREFIX_PATH", &prefixes),
+            ("CARGO_WORKSPACE_DIR", unrelated.as_os_str()),
+        ],
+    );
+    assert_success(&out, "CARGO_WORKSPACE_DIR of another, undeclared workspace");
+}
+
+#[test]
+fn unreadable_dependency_graph_fails_only_a_declaring_workspace() {
+    let tmp = TempDir::new("sub-config-patch");
+    let prefix = tmp.path().join("ros");
+    let ws = tmp.path().join("ws");
+    let fake_itoa = tmp.path().join("fake_itoa");
+    create_std_and_broken_msgs(&prefix);
+    // Keep the include-everything build compiling.
+    fs::remove_dir_all(prefix.join("share/broken_msgs")).unwrap();
+
+    // Local crate overriding `itoa` via `[patch.crates-io]` inside member `m/.cargo/config.toml`.
+    // `cargo metadata` runs from the workspace root, where that patch is not in effect, so
+    // `--locked` rejects the lockfile the build wrote.
+    write_file(
+        &fake_itoa.join("Cargo.toml"),
+        "[package]\nname = \"itoa\"\nversion = \"1.0.99\"\nedition = \"2021\"\n",
+    );
+    // serde_json, a build dependency of ros-env, uses `itoa::Buffer`.
+    write_file(
+        &fake_itoa.join("src/lib.rs"),
+        "pub struct Buffer;\nimpl Buffer { pub fn new() -> Self { Self } pub fn format<T>(&mut self, _: T) -> &str { \"\" } }\n",
+    );
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m\"]\nresolver = \"2\"\n",
+    );
+    let member = ws.join("m");
+    let write_member = |interfaces: &[&str]| {
+        write_declaring_app(&member, "m", interfaces, USES_STD_MSGS);
+        let manifest = fs::read_to_string(member.join("Cargo.toml")).unwrap();
+        write_file(
+            &member.join("Cargo.toml"),
+            &manifest.replace("[dependencies]\n", "[dependencies]\nitoa = \"1.0.99\"\n"),
+        );
+    };
+    write_file(
+        &member.join(".cargo/config.toml"),
+        &format!("[patch.crates-io]\nitoa = {{ path = {:?} }}\n", fake_itoa),
+    );
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let envs = [
+        ("AMENT_PREFIX_PATH", prefixes.as_os_str()),
+        ("CARGO_WORKSPACE_DIR", ws.as_os_str()),
+    ];
+
+    write_member(&["std_msgs"]);
+    let out = cargo_cmd(&member, &["check"], &envs);
+    assert_failure_contains(
+        &out,
+        "`.cargo/config.toml` further down",
+        "declaring workspace whose graph cannot be read",
+    );
+
+    write_member(&[]);
+    let out = cargo_cmd(&member, &["check"], &envs);
+    assert_success(&out, "undeclared workspace whose graph cannot be read");
+}
+
+#[test]
+fn dependency_declarations_count_once_the_workspace_declares() {
+    let tmp = TempDir::new("dependency-declarations");
+    let prefix = tmp.path().join("ros");
+    let app = tmp.path().join("app");
+    let lib = tmp.path().join("geometry_lib");
+    create_std_and_broken_msgs(&prefix);
+    create_mock_interface_crate(
+        &prefix,
+        "geometry_msgs",
+        true,
+        &[],
+        "pub struct Point;\n",
+        "pub struct Point;\n",
+    );
+
+    // A library declaring what it uses, with a key from some newer ros-env.
+    write_file(
+        &lib.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"geometry_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nros-env = {{ path = {:?} }}\n\n\
+             [package.metadata.ros-env]\ninterfaces = [\"geometry_msgs\"]\nfuture-key = true\n",
+            ros_env_dir()
+        ),
+    );
+    write_file(
+        &lib.join("src/lib.rs"),
+        "pub fn p() -> ros_env::geometry_msgs::msg::Point { ros_env::geometry_msgs::msg::Point }\n",
+    );
+
+    let write_app_declaring = |interfaces: &[&str]| {
+        write_declaring_app(&app, "app", interfaces, USES_STD_MSGS);
+        let manifest = fs::read_to_string(app.join("Cargo.toml")).unwrap();
+        write_file(
+            &app.join("Cargo.toml"),
+            &manifest.replace(
+                "[dependencies]\n",
+                &format!("[dependencies]\ngeometry_lib = {{ path = {lib:?} }}\n"),
+            ),
+        );
+    };
+
+    let prefixes = join_prefixes(&[&prefix]);
+    let envs = [
+        ("AMENT_PREFIX_PATH", prefixes.as_os_str()),
+        ("CARGO_WORKSPACE_DIR", app.as_os_str()),
+    ];
+
+    // The app declares only what it uses itself, the library adds `geometry_msgs`.
+    write_app_declaring(&["std_msgs"]);
+    let out = cargo_cmd(&app, &["check"], &envs);
+    assert_success(&out, "app and library declarations");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "ignoring `[package.metadata.ros-env]` in `geometry_lib` key(s) `future-key`"
+        ),
+        "stderr:\n{stderr}"
+    );
+
+    // `ROS_ENV_INTERFACES` takes precedence over every declaration, even one of a package
+    // that is not installed.
+    write_app_declaring(&["std_msgs", "missing_msgs"]);
+    let mut overridden = envs.to_vec();
+    overridden.push(("ROS_ENV_INTERFACES", "std_msgs,geometry_msgs".as_ref()));
+    let out = cargo_cmd(&app, &["check"], &overridden);
+    assert_success(&out, "ROS_ENV_INTERFACES over declarations");
+
+    // Without a declaration of its own, the app is not opted in, so everything is
+    // included, `broken_msgs` too.
+    write_app_declaring(&[]);
+    let out = cargo_cmd(&app, &["check"], &envs);
+    assert_failure_contains(&out, "INVALID", "library declarations alone");
 }

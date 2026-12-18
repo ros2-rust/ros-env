@@ -35,10 +35,16 @@ cargo_toml = "0.22"
 # Helper crate for working with AMENT_PREFIX_PATH
 ament_rs = "0.3"
 
+# Used to read the `cargo metadata` output of the consuming workspace
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [dev-dependencies]
 # The build script unit tests compile its modules in directly.
 ament_rs = "0.3"
 cargo_toml = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [features]
 serde = ["dep:serde", "dep:serde-big-array", "rosidl_runtime_rs/serde"]
