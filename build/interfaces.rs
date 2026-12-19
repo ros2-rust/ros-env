@@ -31,6 +31,8 @@ pub(crate) const ROS_ENV_INTERFACES_ENV_VAR: &str = "ROS_ENV_INTERFACES";
 /// Installed crates under `<prefix>/share/<package>/rust/Cargo.toml` after resolving
 /// overlay precedence. Each manifest is parsed at most once, when it is first needed.
 pub(crate) struct InterfaceRegistry {
+    /// The prefixes searched, in `AMENT_PREFIX_PATH` order.
+    search_prefixes: Vec<PathBuf>,
     /// The crates by package name, each from the first prefix that provides it.
     crates: BTreeMap<String, InstalledCrate>,
 }
@@ -74,7 +76,10 @@ impl InterfaceRegistry {
             }
         }
 
-        Self { crates }
+        Self {
+            search_prefixes: prefixes.to_vec(),
+            crates,
+        }
     }
 
     /// Return what `ros-env` reads from the manifest of the installed crate `name`, failing
@@ -276,7 +281,17 @@ impl InterfaceRegistry {
             })
             .collect();
 
-        InterfaceSelection::new(packages)
+        // Watch every prefix, not only those used, since a missing package may be installed
+        // into any of them later.
+        let rosidl_index_watch_dirs = self
+            .search_prefixes
+            .iter()
+            .filter_map(|prefix| Self::rosidl_index_watch_dir(prefix))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        InterfaceSelection::new(packages).watching(rosidl_index_watch_dirs)
     }
 
     /// Return the `share/<package>/rust/Cargo.toml` manifests installed under `prefix`.
@@ -342,12 +357,47 @@ impl InterfaceRegistry {
 
         excluded
     }
+
+    /// The narrowest existing ament index directory of `prefix` that changes when a generated
+    /// interface package is installed into it, without watching all of `<prefix>/share`:
+    ///
+    /// 1. `rosidl_interfaces/` when present (written only by rosidl, never by cargo-ament-build).
+    /// 2. Its parent `resource_index/` when `rosidl_interfaces/` does not exist yet AND
+    ///    `rust_packages/` is absent. This catches the first interface package installed into a
+    ///    prefix, while avoiding a rebuild on every build from `cargo-ament-build`, which
+    ///    recreates `packages/<pkg>` and `rust_packages/<pkg>` after each build.
+    /// 3. `ament_index/`, or a completely empty `share/`, before `resource_index/` exists.
+    fn rosidl_index_watch_dir(prefix: &Path) -> Option<PathBuf> {
+        let share = prefix.join("share");
+        let ament_index = share.join("ament_index");
+        let resource_index = ament_index.join("resource_index");
+        let rosidl_index = resource_index.join("rosidl_interfaces");
+
+        if rosidl_index.is_dir() {
+            Some(rosidl_index)
+        } else if resource_index.is_dir() {
+            (!resource_index.join("rust_packages").is_dir()).then_some(resource_index)
+        } else if ament_index.is_dir() {
+            Some(ament_index)
+        } else if share.is_dir()
+            && fs::read_dir(&share)
+                .ok()
+                .is_some_and(|mut entries| entries.next().is_none())
+        {
+            Some(share)
+        } else {
+            None
+        }
+    }
 }
 
 /// The generated interface packages exposed by `ros_env`, sorted by name.
 pub(crate) struct InterfaceSelection {
     /// The selected packages, sorted by name.
     packages: Vec<SelectedInterface>,
+    /// For each prefix on `AMENT_PREFIX_PATH`, the ament index directory that changes when
+    /// an interface package is installed into it, if there is one.
+    rosidl_index_watch_dirs: Vec<PathBuf>,
 }
 
 impl InterfaceSelection {
@@ -355,7 +405,19 @@ impl InterfaceSelection {
     /// depend on the order they were found in.
     pub(crate) fn new(mut packages: Vec<SelectedInterface>) -> Self {
         packages.sort_by(|a, b| a.name.cmp(&b.name));
-        Self { packages }
+
+        Self {
+            packages,
+            rosidl_index_watch_dirs: Vec::new(),
+        }
+    }
+
+    /// Also rerun when one of `index_dirs` changes, the ament index directories of the
+    /// prefixes that change when an interface package is installed into them.
+    pub(crate) fn watching(mut self, index_dirs: Vec<PathBuf>) -> Self {
+        self.rosidl_index_watch_dirs = index_dirs;
+
+        self
     }
 
     /// Return whether no package was selected, which `ROS_ENV_INTERFACES=*` treats as an
@@ -369,8 +431,13 @@ impl InterfaceSelection {
         &self.packages
     }
 
-    /// Ask Cargo to rerun when any selected generated manifest or source changes.
+    /// Ask Cargo to rerun when any selected generated manifest or source changes, or when
+    /// an interface package is installed into one of the prefixes.
     pub(crate) fn rerun_if_sources_change(&self) {
+        for index_dir in &self.rosidl_index_watch_dirs {
+            rerun_if_path_changed(index_dir);
+        }
+
         for pkg in &self.packages {
             rerun_if_path_changed(&pkg.cargo_toml);
             let src_dir = pkg.rust_dir.join("src");
