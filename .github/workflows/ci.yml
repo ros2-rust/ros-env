@@ -32,3 +32,30 @@ jobs:
 
       - name: Run build script unit and integration tests
         run: cargo test --locked --features use_ros_shim --test build_unit --test integration
+
+  ros-e2e:
+    name: End-to-end against real ROS 2 Lyrical interfaces
+    runs-on: ubuntu-latest
+    container:
+      image: ros:lyrical-ros-base
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install generated ROS 2 Lyrical interface packages and linker
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            ros-lyrical-example-interfaces \
+            ros-lyrical-test-msgs
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile, link, and run against real generated crates
+        shell: bash
+        run: |
+          source /opt/ros/lyrical/setup.bash
+          cargo test --locked --test ros_e2e -- --ignored --nocapture
