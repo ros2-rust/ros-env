@@ -89,6 +89,7 @@ pub(crate) fn cargo_cmd(cwd: &Path, args: &[&str], envs: &[(&str, &std::ffi::OsS
         .current_dir(cwd)
         // Clear env vars that might be inherited from the developer's shell
         .env_remove("AMENT_PREFIX_PATH")
+        .env_remove("ROS_ENV_INTERFACES")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_BUILD_DIR")
         // Plain output, so tests can search it even when the caller forces colors.

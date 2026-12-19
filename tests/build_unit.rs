@@ -14,7 +14,10 @@ mod interfaces;
 mod common;
 
 use crate::codegen::{render_interfaces, write_if_changed};
-use crate::interfaces::{InterfaceRegistry, InterfaceSelection, SelectedInterface};
+use crate::interfaces::{
+    EnvironmentRequests, InterfaceRegistry, InterfaceRequests, InterfaceSelection,
+    SelectedInterface,
+};
 use common::{TempDir, write_file, write_generated_manifest};
 use std::fs;
 use std::path::Path;
@@ -208,4 +211,116 @@ fn everything_reports_skipped_packages_and_prefers_overlays() {
         );
     }
     assert!(!excluded.contains("some_node"), "{excluded}");
+}
+
+#[test]
+fn environment_requests_parses_wildcard_and_lists() {
+    assert!(EnvironmentRequests::parse("   ").is_none());
+    assert!(matches!(
+        EnvironmentRequests::parse("*"),
+        Some(Ok(EnvironmentRequests::Everything))
+    ));
+    assert!(matches!(
+        EnvironmentRequests::parse(" std_msgs, sensor_msgs\tgeometry_msgs "),
+        Some(Ok(EnvironmentRequests::Packages(_)))
+    ));
+
+    let err = EnvironmentRequests::parse("*, std_msgs")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("*"), "got: {err}");
+
+    let err = EnvironmentRequests::parse(" , ").unwrap().unwrap_err();
+    assert!(err.contains("names no interface packages"), "got: {err}");
+
+    let err = EnvironmentRequests::parse("sensor-msgs")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("sensor_msgs"), "should hint underscore: {err}");
+
+    let err = EnvironmentRequests::parse("std_msgs/msg/Header")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("package"), "got: {err}");
+}
+
+#[test]
+fn resolve_parses_lazily_checks_include_marker_and_respects_overlays() {
+    let tmp = TempDir::new("registry-resolve");
+    let overlay = tmp.path().join("overlay");
+    let underlay = tmp.path().join("underlay");
+
+    // Overlay shadows std_msgs. The underlay provides builtin_interfaces without
+    // `include = true`, like older distro crates do for transitive dependencies.
+    write_generated_manifest(&overlay, "std_msgs", true, &["builtin_interfaces"]);
+    write_generated_manifest(&underlay, "std_msgs", true, &[]);
+    write_generated_manifest(&underlay, "builtin_interfaces", false, &[]);
+
+    // Unrequested corrupt manifest must NOT break resolution.
+    write_file(
+        &underlay.join("share/broken_pkg/rust/Cargo.toml"),
+        "this is [[[ not valid toml",
+    );
+
+    // Non-generated ament_cargo Rust package (like rclrs) has no `include = true`.
+    write_generated_manifest(&underlay, "rclrs", false, &[]);
+    // A generated package whose dependency is not installed.
+    write_generated_manifest(&underlay, "stranded_msgs", true, &["missing_msgs"]);
+
+    let registry = InterfaceRegistry::discover_from_prefixes(&[overlay.clone(), underlay.clone()]);
+
+    // 1. Valid request expands transitive dep and picks overlay over underlay
+    let mut reqs = InterfaceRequests::default();
+    reqs.add_required("std_msgs", "my_node");
+    let selection = registry.resolve(&reqs).unwrap();
+    let names: Vec<&str> = selection
+        .packages()
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["builtin_interfaces", "std_msgs"]);
+    let std_pkg = &selection.packages()[1];
+    assert!(
+        std_pkg.rust_dir.starts_with(&overlay),
+        "{:?}",
+        std_pkg.rust_dir
+    );
+    assert_eq!(std_pkg.dependencies, vec!["builtin_interfaces"]);
+
+    // 2. Requesting a non-generated Rust package (rclrs) fails with clear diagnostic
+    let mut bad_reqs = InterfaceRequests::default();
+    bad_reqs.add_required("rclrs", "my_node");
+    let err = registry
+        .resolve(&bad_reqs)
+        .err()
+        .expect("should reject rclrs");
+    assert!(err.contains("rclrs"), "got: {err}");
+    assert!(err.contains("include = true"), "got: {err}");
+
+    // 3. Requesting a corrupt manifest fails naming the file path (not swallowed!)
+    let mut corrupt_reqs = InterfaceRequests::default();
+    corrupt_reqs.add_required("broken_pkg", "my_node");
+    let err = registry
+        .resolve(&corrupt_reqs)
+        .err()
+        .expect("should report corrupt Cargo.toml");
+    assert!(err.contains("broken_pkg"), "got: {err}");
+    assert!(err.contains("Cargo.toml"), "got: {err}");
+
+    // 4. Missing packages, requested or needed by one, are listed together.
+    let mut missing_reqs = InterfaceRequests::default();
+    missing_reqs.add_required("stranded_msgs", "my_node");
+    missing_reqs.add_required("nav_msgs", "my_node");
+    let err = registry
+        .resolve(&missing_reqs)
+        .err()
+        .expect("should report missing packages");
+    assert!(
+        err.contains("`nav_msgs`, requested by my_node"),
+        "got: {err}"
+    );
+    assert!(
+        err.contains("`missing_msgs`, required by interface package `stranded_msgs`"),
+        "got: {err}"
+    );
 }

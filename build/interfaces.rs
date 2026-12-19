@@ -1,8 +1,10 @@
 //! Finds the generated interface crates installed on `AMENT_PREFIX_PATH` and selects
-//! the ones `ros_env` exposes.
+//! the ones `ros_env` exposes: every one, or those that `ROS_ENV_INTERFACES` requests.
 //!
-//! The types follow a package from discovery to codegen:
+//! The types follow a package from request to codegen:
 //!
+//! - [`EnvironmentRequests`] is what `ROS_ENV_INTERFACES` asks for: every package, or
+//!   [`InterfaceRequests`] naming the packages and who requested each.
 //! - [`InterfaceRegistry`] indexes the crates on `AMENT_PREFIX_PATH` by package name, each
 //!   an [`InstalledCrate`] from the first prefix that provides it, which knows where its
 //!   files are.
@@ -12,16 +14,19 @@
 //!   `ros_env` exposes, combining the location and the dependencies for codegen.
 
 use super::cargo::rerun_if_path_changed;
-use ament_rs::search_paths::get_search_paths;
+use ament_rs::{AMENT_PREFIX_PATH_ENV_VAR, search_paths::get_search_paths};
 use cargo_toml::Manifest;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::env::{self, VarError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The table under `[package.metadata]` where generated crates carry the `include`
 /// marker.
 pub(crate) const METADATA_TABLE: &str = "ros-env";
+/// Names the interface packages to include instead of every one that is installed.
+pub(crate) const ROS_ENV_INTERFACES_ENV_VAR: &str = "ROS_ENV_INTERFACES";
 
 /// Installed crates under `<prefix>/share/<package>/rust/Cargo.toml` after resolving
 /// overlay precedence. Each manifest is parsed at most once, when it is first needed.
@@ -86,6 +91,125 @@ impl InterfaceRegistry {
     fn included_crate(&self, name: &str) -> &ParsedGeneratedCrate {
         self.parsed_crate(name)
             .expect("included packages have parsed manifests")
+    }
+
+    /// Resolve the requested interfaces plus their transitive `*` dependencies.
+    ///
+    /// Only the manifests of requested packages and their dependencies are parsed, so a
+    /// broken package elsewhere on `AMENT_PREFIX_PATH` does not affect the build.
+    pub(crate) fn resolve(
+        &self,
+        requests: &InterfaceRequests,
+    ) -> Result<InterfaceSelection, String> {
+        let (requested, mut missing) = self.installed_requests(&requests.required)?;
+        let (included, missing_dependencies) = self.with_dependencies(requested)?;
+
+        // Missing packages, requested or needed by one, are reported together.
+        missing.extend(missing_dependencies.iter().map(|missing| {
+            format!(
+                "  - `{}`, required by interface package `{}`",
+                missing.dependency, missing.required_by
+            )
+        }));
+
+        fail_if_missing(missing)?;
+
+        // Requests are validated when parsed, but their dependencies are not.
+        if let Some(package) = included.iter().find(|package| !is_module_name(package)) {
+            return Err(format!(
+                "interface package `{package}` cannot be exposed, its name is not a valid \
+                 Rust module name"
+            ));
+        }
+
+        Ok(self.build_selection(included))
+    }
+
+    /// Return the requested packages that are installed, and a line naming each one that
+    /// is not and who requested it. Fails listing the requested packages that are installed
+    /// but are not generated interface packages.
+    fn installed_requests(
+        &self,
+        required: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<(BTreeSet<String>, Vec<String>), String> {
+        let mut installed = BTreeSet::new();
+        let mut missing = Vec::new();
+        let mut not_generated = Vec::new();
+
+        for (interface, requesters) in required {
+            let Some(installed_crate) = self.crates.get(interface) else {
+                missing.push(format!(
+                    "  - `{interface}`, requested by {}",
+                    requested_by(requesters)
+                ));
+
+                continue;
+            };
+
+            if self.parsed_crate(interface)?.include {
+                installed.insert(interface.clone());
+            } else {
+                not_generated.push(format!(
+                    "  - `{interface}` (requested by {}) is installed at `{}` but is not a \
+                     generated interface package (missing `[package.metadata.{METADATA_TABLE}] include = true`)",
+                    requested_by(requesters),
+                    installed_crate.rust_dir.display()
+                ));
+            }
+        }
+
+        if !not_generated.is_empty() {
+            not_generated.sort();
+
+            return Err(format!(
+                "the following requested packages are not generated ROS interface crates:\n{}",
+                not_generated.join("\n")
+            ));
+        }
+
+        Ok((installed, missing))
+    }
+
+    /// Return `roots` with their transitive `*` dependencies, and each dependency that is
+    /// not installed. Fails when a manifest cannot be parsed.
+    ///
+    /// As in `everything`, dependencies do not need the marker, which crates generated
+    /// before rosidl_rust#21 lack.
+    fn with_dependencies(
+        &self,
+        roots: BTreeSet<String>,
+    ) -> Result<(BTreeSet<String>, Vec<MissingDependency>), String> {
+        let mut pending: VecDeque<String> = roots.iter().cloned().collect();
+        let mut included = roots;
+        let mut missing = Vec::new();
+
+        while let Some(package) = pending.pop_front() {
+            for dependency in &self.parsed_crate(&package)?.dependencies {
+                if !self.crates.contains_key(dependency) {
+                    missing.push(MissingDependency {
+                        dependency: dependency.clone(),
+                        required_by: package.clone(),
+                    });
+                } else if included.insert(dependency.clone()) {
+                    pending.push_back(dependency.clone());
+                }
+            }
+        }
+
+        Ok((included, missing))
+    }
+
+    /// Include every generated interface package, as `ros-env` did before selection
+    /// existed. Returns the selection and a warning for each package left out.
+    pub(crate) fn include_everything(&self) -> (InterfaceSelection, Vec<String>) {
+        let (selection, excluded) = self.everything();
+
+        let warnings = excluded
+            .into_iter()
+            .map(|reason| format!("left out {reason}"))
+            .collect();
+
+        (selection, warnings)
     }
 
     /// Select every installed generated package that can be included.
@@ -234,6 +358,12 @@ impl InterfaceSelection {
         Self { packages }
     }
 
+    /// Return whether no package was selected, which `ROS_ENV_INTERFACES=*` treats as an
+    /// error.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+    }
+
     /// Return the selected packages, sorted by name.
     pub(crate) fn packages(&self) -> &[SelectedInterface] {
         &self.packages
@@ -264,6 +394,152 @@ pub(crate) struct SelectedInterface {
     pub(crate) cargo_toml: PathBuf,
     /// Interface packages this one refers to through `use crate::<dependency>`.
     pub(crate) dependencies: Vec<String>,
+}
+
+/// Interface packages named by `ROS_ENV_INTERFACES`.
+///
+/// Build systems other than Cargo, Bazel's `rules_rust` for instance, know their own
+/// dependency graph and can name the packages a build needs here instead of having
+/// `ros-env` include everything it finds.
+#[derive(Debug)]
+pub(crate) enum EnvironmentRequests {
+    /// `*`: every generated package on `AMENT_PREFIX_PATH` that can be included.
+    Everything,
+    /// The packages listed by name, all required.
+    Packages(InterfaceRequests),
+}
+
+impl EnvironmentRequests {
+    /// Read `ROS_ENV_INTERFACES`, a comma or whitespace separated list of packages,
+    /// or `*` on its own for everything.
+    ///
+    /// Returns `None` when the variable is unset or blank.
+    pub(crate) fn from_env() -> Option<Result<Self, String>> {
+        let value = match env::var(ROS_ENV_INTERFACES_ENV_VAR) {
+            Ok(value) => value,
+            Err(VarError::NotPresent) => return None,
+            Err(VarError::NotUnicode(_)) => {
+                return Some(Err(format!(
+                    "`{ROS_ENV_INTERFACES_ENV_VAR}` is not valid UTF-8"
+                )));
+            }
+        };
+
+        Self::parse(&value)
+    }
+
+    /// Pure parser for `ROS_ENV_INTERFACES`, testable without mutating process env.
+    pub(crate) fn parse(value: &str) -> Option<Result<Self, String>> {
+        let value = value.trim();
+
+        if value.is_empty() {
+            return None;
+        }
+
+        if value == "*" {
+            return Some(Ok(Self::Everything));
+        }
+
+        Some(Self::parse_packages(value))
+    }
+
+    /// Select the requested packages from `registry`. Returns the selection and a warning
+    /// for each package `*` leaves out, or an error when a named package cannot be
+    /// included or `*` finds none that can be.
+    pub(crate) fn select(
+        &self,
+        registry: &InterfaceRegistry,
+    ) -> Result<(InterfaceSelection, Vec<String>), String> {
+        match self {
+            Self::Packages(requests) => Ok((registry.resolve(requests)?, Vec::new())),
+            Self::Everything => Self::select_everything(registry),
+        }
+    }
+
+    /// Parse a list of package names, rejecting `*` among them and names that cannot be
+    /// interface packages.
+    fn parse_packages(value: &str) -> Result<Self, String> {
+        let declaration = format!("`{ROS_ENV_INTERFACES_ENV_VAR}`");
+        let mut requests = InterfaceRequests::default();
+
+        for name in value.split(|character: char| character == ',' || character.is_whitespace()) {
+            if name.is_empty() {
+                continue;
+            }
+
+            if name == "*" {
+                return Err(format!(
+                    "{declaration} combines `*` with package names. `*` already selects \
+                     every package, so set it on its own."
+                ));
+            }
+
+            let interface = validated_interface(name, &declaration)?;
+            requests.add_required(interface, ROS_ENV_INTERFACES_ENV_VAR);
+        }
+
+        if requests.is_empty() {
+            return Err(format!("{declaration} names no interface packages"));
+        }
+
+        Ok(Self::Packages(requests))
+    }
+
+    /// Include every generated interface package for `*`, failing when none can be
+    /// included.
+    fn select_everything(
+        registry: &InterfaceRegistry,
+    ) -> Result<(InterfaceSelection, Vec<String>), String> {
+        let context = format!("`{ROS_ENV_INTERFACES_ENV_VAR}=*`");
+        let (selection, excluded) = registry.everything();
+
+        if selection.is_empty() {
+            let reasons: String = excluded
+                .iter()
+                .map(|reason| format!("\n  - {reason}"))
+                .collect();
+
+            return Err(format!(
+                "{context} found no generated interface package on \
+                 {AMENT_PREFIX_PATH_ENV_VAR} that can be included.{reasons}\n\
+                 Make sure the packages are built and their workspace is sourced."
+            ));
+        }
+
+        let warnings = excluded
+            .iter()
+            .map(|reason| format!("{context} left out {reason}"))
+            .collect();
+
+        Ok((selection, warnings))
+    }
+}
+
+/// Interface packages requested by name, each with the names of whoever requested it so
+/// errors can point back at them.
+#[derive(Debug, Default)]
+pub(crate) struct InterfaceRequests {
+    /// Packages the build fails without, each with its requesters.
+    required: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl InterfaceRequests {
+    /// Return whether no ROS interfaces were requested.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.required.is_empty()
+    }
+
+    /// Require `interface`, recording `requester` as one who asked for it.
+    pub(crate) fn add_required(
+        &mut self,
+        interface: impl Into<String>,
+        requester: impl Into<String>,
+    ) {
+        self.required
+            .entry(interface.into())
+            .or_default()
+            .insert(requester.into());
+    }
 }
 
 /// An installed crate discovered at `<prefix>/share/<package>/rust/Cargo.toml`.
@@ -345,6 +621,69 @@ impl ParsedGeneratedCrate {
             dependencies,
         }
     }
+}
+
+/// A `*` dependency of an interface package that is not installed.
+struct MissingDependency {
+    /// The package that is not installed.
+    dependency: String,
+    /// The interface package that depends on it.
+    required_by: String,
+}
+
+/// The names of whoever requested a package, separated by commas.
+fn requested_by(requesters: &BTreeSet<String>) -> String {
+    let names: Vec<&str> = requesters.iter().map(String::as_str).collect();
+
+    names.join(", ")
+}
+
+/// Fail when `missing` is not empty, listing one package per line, sorted and without
+/// duplicates.
+fn fail_if_missing(mut missing: Vec<String>) -> Result<(), String> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    missing.sort();
+    missing.dedup();
+
+    Err(format!(
+        "the following interface packages were not found on {AMENT_PREFIX_PATH_ENV_VAR}:\n{}\n\
+         Make sure the packages are built and their workspace is sourced.",
+        missing.join("\n")
+    ))
+}
+
+/// Return `interface` if it can be an interface package name. Otherwise fail with a
+/// message naming `declaration`, with a hint for mistakes such as `-` or a message path.
+fn validated_interface(interface: &str, declaration: &str) -> Result<String, String> {
+    if is_module_name(interface) {
+        return Ok(interface.to_owned());
+    }
+
+    if interface.contains('-') {
+        let suggested = interface.replace('-', "_");
+
+        if is_module_name(&suggested) {
+            return Err(format!(
+                "{declaration} asks for `{interface}`, which is not a valid Rust module \
+                 name. Did you mean `{suggested}`?"
+            ));
+        }
+    }
+
+    if interface.contains('/') {
+        return Err(format!(
+            "{declaration} asks for `{interface}`, which looks like a message path rather \
+             than a ROS interface package name. Name the package itself, for example `std_msgs`."
+        ));
+    }
+
+    Err(format!(
+        "{declaration} asks for `{interface}`, which is not a valid Rust module name. \
+         Interface packages are named like `std_msgs`."
+    ))
 }
 
 /// Return whether `name` can name a module of `ros_env`: an ASCII letter or `_`, then
