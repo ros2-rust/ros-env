@@ -372,6 +372,36 @@ pub mod rcl_interfaces {
                 "rcl_interfaces/msg/ListParametersResult"
             );
             stub_sequence_alloc!(ListParametersResult);
+
+            #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+            #[derive(Clone, Debug, Default, PartialEq, PartialOrd)]
+            pub struct LoggerLevel {
+                pub name: rosidl_runtime_rs::String,
+                pub level: u32,
+            }
+
+            impl LoggerLevel {
+                pub const LOG_LEVEL_UNKNOWN: u8 = 0;
+                pub const LOG_LEVEL_DEBUG: u8 = 10;
+                pub const LOG_LEVEL_INFO: u8 = 20;
+                pub const LOG_LEVEL_WARN: u8 = 30;
+                pub const LOG_LEVEL_ERROR: u8 = 40;
+                pub const LOG_LEVEL_FATAL: u8 = 50;
+            }
+            stub_rmw_message!(LoggerLevel, "rcl_interfaces/msg/LoggerLevel");
+            stub_sequence_alloc!(LoggerLevel);
+
+            #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+            #[derive(Clone, Debug, Default, PartialEq, PartialOrd)]
+            pub struct SetLoggerLevelsResult {
+                pub successful: bool,
+                pub reason: rosidl_runtime_rs::String,
+            }
+            stub_rmw_message!(
+                SetLoggerLevelsResult,
+                "rcl_interfaces/msg/SetLoggerLevelsResult"
+            );
+            stub_sequence_alloc!(SetLoggerLevelsResult);
         }
     }
 
@@ -426,6 +456,20 @@ pub mod rcl_interfaces {
                 "rcl_interfaces/srv/SetParametersAtomically",
                 { pub parameters: rosidl_runtime_rs::Sequence<Parameter>, },
                 { pub result: SetParametersResult, }
+            );
+
+            stub_service!(
+                GetLoggerLevels,
+                "rcl_interfaces/srv/GetLoggerLevels",
+                { pub names: rosidl_runtime_rs::Sequence<rosidl_runtime_rs::String>, },
+                { pub levels: rosidl_runtime_rs::Sequence<LoggerLevel>, }
+            );
+
+            stub_service!(
+                SetLoggerLevels,
+                "rcl_interfaces/srv/SetLoggerLevels",
+                { pub levels: rosidl_runtime_rs::Sequence<LoggerLevel>, },
+                { pub results: rosidl_runtime_rs::Sequence<SetLoggerLevelsResult>, }
             );
         }
     }
