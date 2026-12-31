@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "ros-env"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ament_rs",
  "cargo_toml",
