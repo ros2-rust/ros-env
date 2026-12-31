@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  check:
+    name: Format, Clippy & Docs
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: '--cfg ros_distro="humble"'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy (ROS shim)
+        run: cargo clippy --locked --features use_ros_shim --all-targets -- -D warnings
+
+      - name: Build documentation (docs.rs config)
+        run: cargo doc --locked --no-deps --features use_ros_shim

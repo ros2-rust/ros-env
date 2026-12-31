@@ -1,0 +1,4 @@
+# Keep the import and expression style this crate was written in. The crate
+# edition stays at 2021 because the generated interface sources it includes are
+# emitted for 2021, but the style rules are independent of that.
+style_edition = "2024"

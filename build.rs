@@ -1,4 +1,4 @@
-use ament_rs::{search_paths::get_search_paths, AMENT_PREFIX_PATH_ENV_VAR};
+use ament_rs::{AMENT_PREFIX_PATH_ENV_VAR, search_paths::get_search_paths};
 use cargo_toml::Manifest;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
