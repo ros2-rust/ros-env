@@ -23,6 +23,11 @@ A crate that cannot be included is left out with a cargo warning that says why, 
 instance because its `Cargo.toml` cannot be parsed or because a package it needs is not
 installed.
 
+`ros-env` is rebuilt when a selected crate changes, when `AMENT_PREFIX_PATH` changes, and when
+a generated interface package is installed into a prefix that is already on
+`AMENT_PREFIX_PATH`, which is common with `colcon build --merge-install`. It finds the latter
+through the ament resource index rather than by watching all of `share/`.
+
 ## Selecting interfaces with `ROS_ENV_INTERFACES`
 Including every package on `AMENT_PREFIX_PATH` makes build times grow with the size of the
 ROS installation. To include only what a build uses, name the interface packages in the
