@@ -71,6 +71,19 @@ RUSTFLAGS='--cfg ros_distro="humble"' cargo test --features use_ros_shim --test 
 
 In a sourced ROS 2 environment, a plain `cargo test` runs them as well.
 
+If `example_interfaces` and `test_msgs` are installed there too (such as
+`ros-lyrical-example-interfaces` and `ros-lyrical-test-msgs`), you can also run the
+end-to-end compile, link, and runtime FFI test against real generated crates:
+
+```bash
+cargo test --locked --test ros_e2e -- --ignored
+```
+
+It is left out of a plain `cargo test` because it builds a separate project from scratch,
+once with every generated interface package on `AMENT_PREFIX_PATH`. That is slow with a
+large workspace sourced, fails if any of those packages does not compile, and needs access
+to crates.io.
+
 ## AI Policy
 Generative tools are allowed in producing contributions to its projects, with some qualifications:
 

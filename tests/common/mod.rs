@@ -1,5 +1,6 @@
 //! Helpers shared by the test binaries. Each binary compiles this module on its own.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -111,4 +112,79 @@ pub(crate) fn assert_success(output: &Output, context: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The `interfaces.rs` of the `ros-env` build in the debug profile of `target`. Panics
+/// unless there is exactly one.
+pub(crate) fn generated_interfaces(target: &Path) -> String {
+    // A missing `debug/build` means nothing was built, which the count below reports.
+    let entries = fs::read_dir(target.join("debug/build"))
+        .into_iter()
+        .flatten();
+
+    let mut generated = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        // Older Cargo builds into `build/ros-env-<hash>/out`, newer Cargo with its build-dir
+        // layout into `build/ros-env/<hash>/out`.
+        let out_dirs: Vec<PathBuf> = if name.starts_with("ros-env-") {
+            vec![entry.path().join("out")]
+        } else if name == "ros-env" {
+            fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|hash| hash.path().join("out"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for path in out_dirs.iter().map(|out| out.join("interfaces.rs")) {
+            if path.is_file() {
+                generated.push(fs::read_to_string(path).expect("read interfaces.rs"));
+            }
+        }
+    }
+
+    assert_eq!(
+        generated.len(),
+        1,
+        "expected exactly 1 ros-env build under {}",
+        target.display()
+    );
+
+    generated.remove(0)
+}
+
+/// The package modules of a generated `interfaces.rs`, its top-level `pub mod <package> {`
+/// lines.
+pub(crate) fn package_modules(generated: &str) -> BTreeSet<String> {
+    generated
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub mod ")?.strip_suffix(" {"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Assert that a generated `interfaces.rs` has a module for each package in `included` and
+/// none for those in `left_out`.
+pub(crate) fn assert_packages(generated: &str, included: &[&str], left_out: &[&str]) {
+    let modules = package_modules(generated);
+
+    for package in included {
+        assert!(
+            modules.contains(*package),
+            "`{package}` is missing from {modules:?}"
+        );
+    }
+
+    for package in left_out {
+        assert!(
+            !modules.contains(*package),
+            "`{package}` should be left out of {modules:?}"
+        );
+    }
 }
